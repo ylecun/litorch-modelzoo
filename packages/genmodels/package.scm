@@ -1,0 +1,6 @@
+((name . "genmodels")
+ (version . "1.0.0")
+ (description . "Generative Image & Video models for LiTorch: AutoencoderKL VAE (SD/SDXL/FLUX 4-ch & 16-ch), DiT (AdaLN-Zero Diffusion Transformer), FLUX / SD3 MMDiT (Dual+Single-Stream 2D-RoPE Rectified Flow), and VideoDiT (3D Patchify + 3D-RoPE)")
+ (author . "LiTorch")
+ (entry . "init.scm")
+ (dependencies . ("nnlib" "modelzoo")))

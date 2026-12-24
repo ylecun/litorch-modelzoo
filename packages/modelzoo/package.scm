@@ -1,0 +1,6 @@
+((name . "modelzoo")
+ (version . "1.0.0")
+ (description . "Unified LiTorch Model Zoo core hub: C++17 JSON & BPE tokenizer, sharded .safetensors HF Hub loader/saver, precision-safe lazy layers, 1D/2D/3D RoPE, and cross-modality zoo-load dispatcher")
+ (author . "LiTorch")
+ (entry . "init.scm")
+ (dependencies . ("nnlib")))

@@ -1,0 +1,125 @@
+;; ============================================================================
+;; packages/vision/depth.scm — Depth Anything V2 (DINOv2 Backbone + DPT Head)
+;; ============================================================================
+
+(define-class DPTResidualConvUnit (Module)
+  "Residual 3x3 Conv unit used inside DPT Feature Fusion Blocks."
+  (fields conv1 conv2)
+  (constructor (ch . opts)
+    (let* ((cfg (%nn-parse-opts opts '((device . cpu) (dtype . float32) (lazy? . #f))))
+           (dev (dict-ref cfg 'device 'cpu))
+           (dt  (dict-ref cfg 'dtype 'float32))
+           (lz  (dict-ref cfg 'lazy? #f)))
+      (setq device dev
+            conv1 (ZooConv2d ch ch 3 1 1 'device dev 'dtype dt 'lazy? lz)
+            conv2 (ZooConv2d ch ch 3 1 1 'device dev 'dtype dt 'lazy? lz))))
+  (method (submodules) (list conv1 conv2))
+  (method (forward x)
+    (+ x (conv2 (nn-relu (conv1 (nn-relu x)))))))
+
+(define-class DPTFusionBlock (Module)
+  "Multi-scale Feature Fusion Block: optional skip merge + 2x residual conv + 2x bilinear upsample + 1x1 proj."
+  (fields rcu1 rcu2 out-conv)
+  (constructor (ch . opts)
+    (let* ((cfg (%nn-parse-opts opts '((device . cpu) (dtype . float32) (lazy? . #f))))
+           (dev (dict-ref cfg 'device 'cpu))
+           (dt  (dict-ref cfg 'dtype 'float32))
+           (lz  (dict-ref cfg 'lazy? #f)))
+      (setq device dev
+            rcu1     (DPTResidualConvUnit ch 'device dev 'dtype dt 'lazy? lz)
+            rcu2     (DPTResidualConvUnit ch 'device dev 'dtype dt 'lazy? lz)
+            out-conv (ZooConv2d ch ch 1 1 0 'device dev 'dtype dt 'lazy? lz))))
+  (method (submodules) (list rcu1 rcu2 out-conv))
+  (method (forward x . rest)
+    (let* ((skip (if (pair? rest) (car rest) #f))
+           (h0   (if skip (+ x (rcu1 skip)) x))
+           (h1   (rcu2 h0))
+           (H2   (* 2 (h1 'size 2)))
+           (W2   (* 2 (h1 'size 3)))
+           (up   ((nn-interpolate (h1 'to 'float32) (list H2 W2) 'bilinear #t) 'to (h1 'dtype))))
+      (out-conv up))))
+
+(define-class DepthAnythingV2 (Module)
+  "Depth Anything V2 monocular depth estimator (DINOv2 backbone + 4-stage DPT reassembly & fusion neck).
+Input: `[B, 3, H, W]` -> Output: non-negative relative depth map `[B, 1, H, W]`."
+  (fields config out-indices features-ch backbone
+          proj0 proj1 proj2 proj3
+          resize0 resize1 resize3
+          scratch0 scratch1 scratch2 scratch3
+          fuse3 fuse2 fuse1 fuse0
+          head-conv1 head-conv2 head-conv3)
+  (constructor (cfg-dict . opts)
+    (let* ((ocfg  (%nn-parse-opts opts '((device . cpu) (dtype . float32) (lazy? . #f))))
+           (dev   (dict-ref ocfg 'device 'cpu))
+           (dt    (dict-ref ocfg 'dtype 'float32))
+           (lz    (dict-ref ocfg 'lazy? #f))
+           (bcfg  (or (dict-ref cfg-dict "backbone_config" #f) cfg-dict))
+           (hs    (dict-ref bcfg "hidden_size" 384))
+           (nl    (dict-ref bcfg "num_hidden_layers" 12))
+           (fch   (dict-ref cfg-dict "fusion_hidden_size" 64))
+           (ochs  (dict-ref cfg-dict "reassemble_factors" '(48 96 192 384)))
+           (c0    (list-ref ochs 0))
+           (c1    (list-ref ochs 1))
+           (c2    (list-ref ochs 2))
+           (c3    (list-ref ochs 3))
+           (idxs  (or (dict-ref cfg-dict "out_indices" #f)
+                      (list (max 0 (- (quotient nl 4) 1))
+                            (max 0 (- (quotient nl 2) 1))
+                            (max 0 (- (quotient (* 3 nl) 4) 1))
+                            (- nl 1)))))
+      (setq config      cfg-dict
+            out-indices idxs
+            features-ch fch
+            device      dev
+            backbone    (DINOv2Model bcfg 'device dev 'dtype dt 'lazy? lz)
+            proj0       (ZooConv2d hs c0 1 1 0 'device dev 'dtype dt 'lazy? lz)
+            proj1       (ZooConv2d hs c1 1 1 0 'device dev 'dtype dt 'lazy? lz)
+            proj2       (ZooConv2d hs c2 1 1 0 'device dev 'dtype dt 'lazy? lz)
+            proj3       (ZooConv2d hs c3 1 1 0 'device dev 'dtype dt 'lazy? lz)
+            resize0     (ZooConvTranspose2d c0 c0 4 4 0 'device dev 'dtype dt 'lazy? lz)
+            resize1     (ZooConvTranspose2d c1 c1 2 2 0 'device dev 'dtype dt 'lazy? lz)
+            resize3     (ZooConv2d c3 c3 3 2 1 'device dev 'dtype dt 'lazy? lz)
+            scratch0    (ZooConv2d c0 fch 3 1 1 'bias #f 'device dev 'dtype dt 'lazy? lz)
+            scratch1    (ZooConv2d c1 fch 3 1 1 'bias #f 'device dev 'dtype dt 'lazy? lz)
+            scratch2    (ZooConv2d c2 fch 3 1 1 'bias #f 'device dev 'dtype dt 'lazy? lz)
+            scratch3    (ZooConv2d c3 fch 3 1 1 'bias #f 'device dev 'dtype dt 'lazy? lz)
+            fuse3       (DPTFusionBlock fch 'device dev 'dtype dt 'lazy? lz)
+            fuse2       (DPTFusionBlock fch 'device dev 'dtype dt 'lazy? lz)
+            fuse1       (DPTFusionBlock fch 'device dev 'dtype dt 'lazy? lz)
+            fuse0       (DPTFusionBlock fch 'device dev 'dtype dt 'lazy? lz)
+            head-conv1  (ZooConv2d fch (quotient fch 2) 3 1 1 'device dev 'dtype dt 'lazy? lz)
+            head-conv2  (ZooConv2d (quotient fch 2) 32 3 1 1 'device dev 'dtype dt 'lazy? lz)
+            head-conv3  (ZooConv2d 32 1 1 1 0 'device dev 'dtype dt 'lazy? lz))))
+  (method (submodules)
+    (list backbone proj0 proj1 proj2 proj3 resize0 resize1 resize3
+          scratch0 scratch1 scratch2 scratch3 fuse3 fuse2 fuse1 fuse0
+          head-conv1 head-conv2 head-conv3))
+  (method (forward x)
+    (let* ((H     (x 'size 2))
+           (W     (x 'size 3))
+           (B     (x 'size 0))
+           (hs    (field backbone 'hidden-size))
+           (feats (backbone 'forward-intermediate x out-indices))
+           (to-2d (lambda (entry)
+                    (let ((tok (list-ref entry 0))
+                          (gh  (list-ref entry 2))
+                          (gw  (list-ref entry 3)))
+                      (((tok 'transpose 1 2) 'contiguous) 'reshape (list B hs gh gw)))))
+           (f0    (scratch0 (resize0 (proj0 (to-2d (list-ref feats 0))))))
+           (f1    (scratch1 (resize1 (proj1 (to-2d (list-ref feats 1))))))
+           (f2    (scratch2 (proj2 (to-2d (list-ref feats 2)))))
+           (f3    (scratch3 (resize3 (proj3 (to-2d (list-ref feats 3))))))
+           (match-sz (lambda (a b)
+                       (if (and (= (a 'size 2) (b 'size 2)) (= (a 'size 3) (b 'size 3)))
+                           a
+                           ((nn-interpolate (a 'to 'float32) (list (b 'size 2) (b 'size 3)) 'bilinear #t) 'to (a 'dtype)))))
+           (p3    (fuse3 f3))
+           (p2    (fuse2 (match-sz p3 f2) f2))
+           (p1    (fuse1 (match-sz p2 f1) f1))
+           (p0    (fuse0 (match-sz p1 f0) f0))
+           (d1    (head-conv1 p0))
+           (d-up  ((nn-interpolate (d1 'to 'float32) (list H W) 'bilinear #t) 'to (x 'dtype))))
+      (nn-relu (head-conv3 (nn-relu (head-conv2 d-up))))))
+  (method (summary)
+    (format "DepthAnythingV2(backbone_hidden=~a, fusion=~a, params=~a)"
+            (field backbone 'hidden-size) features-ch (self 'num-parameters))))

@@ -1,196 +1,27 @@
 ;; ============================================================================
-;; packages/llm/model.scm — Modern Decoder-Only LLM Architecture in LiTorch
+;; packages/llm/model.scm — Modern Decoder-Only LLMs, MoE, MLA & Mamba SSM
 ;; ============================================================================
 ;;
-;; Implements the unified Llama / Qwen2 / Qwen3 / Mistral / Ministral 3 decoder
-;; Transformer architecture as standard `lib/nnlib` `Module` subclasses:
-;;   - `LLMRMSNorm`       : FP32-upcast RMSNorm (numerically exact in BF16/FP16/FP32)
-;;   - `LLMLinear`        : Linear with optional `'lazy? #t` (zero-waste weight loading)
-;;   - `LLMEmbedding`     : Embedding with optional `'lazy? #t`
-;;   - `RoPECache`        : Precomputed Rotary Position Embeddings (Llama3/Qwen/Mistral)
-;;   - `GQAAttention`     : Grouped-Query Attention + optional QK-RMSNorm (Qwen3),
-;;                          optional QKV bias (Qwen2), sliding window, and KV-cache
-;;   - `LLMSwiGLU`        : Gated SwiGLU MLP (`down(silu(gate(x)) * up(x))`)
-;;   - `LLMDecoderBlock`  : Pre-RMSNorm Transformer decoder block
-;;   - `CausalLM`         : Full autoregressive LLM with cached generation, top-k/top-p
-;;                          sampling, repetition penalty, streaming callback, and chat!
+;; Implements a unified open-weights language model runtime as `lib/nnlib` `Module`s:
+;;   - Dense Transformers : Llama 3, Qwen2/2.5, Qwen3, Mistral/Ministral 3, SmolLM2,
+;;                          Gemma 2 / Gemma 3 (GeGLU, 1+w RMSNorm, softcap, alternating SWA),
+;;                          Phi-3 / Phi-4 (LongRoPE, fused QKV/GateUp loader)
+;;   - Sparse MoE         : `SparseMoEMLP` (Qwen3-MoE, Mixtral, DeepSeek-V3, GPT-OSS)
+;;                          with top-k routing, optional shared experts & aux balance loss
+;;   - DeepSeek MLA       : `MLAAttention` (Multi-Head Latent Attention with compressed KV/Q
+;;                          latent projections & decoupled RoPE)
+;;   - State-Space Models : `MambaBlock` & `MambaLM` (Selective Scan S6 with O(1) recurrent cache)
 
-;; -------------------- 1. Precision-Safe & Lazy-Allocating Base Layers --------------------
+;; Backwards-compatible aliases to shared `modelzoo` lazy primitives
+(define LLMRMSNorm   ZooRMSNorm)
+(define LLMLinear    ZooLinear)
+(define LLMEmbedding ZooEmbedding)
+(define RoPECache    ZooRoPECache)
 
-(define-class LLMRMSNorm (Module)
-  "HF-exact RMSNorm computing variance in float32 before casting back to input dtype.
-Usage: (LLMRMSNorm dim ['eps 1e-6] ['device 'cpu] ['dtype 'float32] ['lazy? #f])"
-  (fields dim (eps 1e-6) dtype (weight #f))
-  (constructor (d . opts)
-    (let ((cfg (%nn-parse-opts opts '((eps . 1e-6) (device . cpu) (dtype . float32) (lazy? . #f)))))
-      (setq dim    d
-            eps    (* 1.0 (dict-ref cfg 'eps 1e-6))
-            device (dict-ref cfg 'device 'cpu)
-            dtype  (dict-ref cfg 'dtype 'float32))
-      (unless (dict-ref cfg 'lazy? #f)
-        (self 'reset-parameters!))))
-  (method (reset-parameters!)
-    (setq weight (tensor-ones (list dim) 'dtype dtype 'device device 'requires-grad #t))
-    self)
-  (method (set-weight! t)
-    (setq weight t device (t 'device) dtype (t 'dtype))
-    self)
-  (method (move-own-parameters! dev)
-    (when (tensor? weight) (setq weight (%nn-leaf-tensor weight dev)))
-    self)
-  (method (own-parameters) (if (tensor? weight) (list weight) '()))
-  (method (forward x)
-    (let* ((orig-dt (x 'dtype))
-           (x32     (if (eq? orig-dt 'float32) x (x 'to 'float32)))
-           (ms      ((x32 'pow 2.0) 'mean -1 #t))
-           (normed  ((x32 'mul ((ms 'add eps) 'rsqrt)) 'to orig-dt)))
-      (normed 'mul weight))))
+(define %llm-rotate-half zoo-rotate-half)
+(define %llm-apply-rope  zoo-apply-rope)
 
-(define-class LLMLinear (Module)
-  "Linear layer `y = x W^T [+ b]` supporting `'lazy? #t` for zero-overhead checkpoint loading.
-Usage: (LLMLinear in-f out-f ['bias #f] ['device 'cpu] ['dtype 'float32] ['lazy? #f])"
-  (fields in-features out-features (use-bias #f) dtype (weight #f) (bias #f))
-  (constructor (in-f out-f . opts)
-    (let ((cfg (%nn-parse-opts opts '((bias . #f) (device . cpu) (dtype . float32) (lazy? . #f)))))
-      (setq in-features  in-f
-            out-features out-f
-            use-bias     (dict-ref cfg 'bias #f)
-            device       (dict-ref cfg 'device 'cpu)
-            dtype        (dict-ref cfg 'dtype 'float32))
-      (unless (dict-ref cfg 'lazy? #f)
-        (self 'reset-parameters!))))
-  (method (reset-parameters!)
-    (let ((std (/ 1.0 (sqrt (* 1.0 in-features)))))
-      (setq weight (((tensor-mul (tensor-randn (list out-features in-features)) std) 'to dtype device) 'requires-grad! #t)
-            bias   (if use-bias
-                       (tensor-zeros (list out-features) 'dtype dtype 'device device 'requires-grad #t)
-                       #f)))
-    self)
-  (method (set-weight! t)
-    (setq weight t device (t 'device) dtype (t 'dtype))
-    self)
-  (method (set-bias! t)
-    (setq bias t use-bias (not (not t)))
-    self)
-  (method (move-own-parameters! dev)
-    (when weight (setq weight (%nn-leaf-tensor weight dev)))
-    (when bias   (setq bias   (%nn-leaf-tensor bias dev)))
-    self)
-  (method (own-parameters)
-    (cond ((and (tensor? weight) (tensor? bias)) (list weight bias))
-          ((tensor? weight) (list weight))
-          (else '())))
-  (method (forward x)
-    (if (tensor? bias)
-        (nn-linear x weight bias)
-        (nn-linear x weight))))
-
-(define-class LLMEmbedding (Module)
-  "Token embedding table `[vocab-size, embed-dim]` supporting `'lazy? #t` checkpoint loading."
-  (fields num-embeddings embedding-dim dtype (weight #f))
-  (constructor (v d . opts)
-    (let ((cfg (%nn-parse-opts opts '((device . cpu) (dtype . float32) (lazy? . #f)))))
-      (setq num-embeddings v
-            embedding-dim  d
-            device         (dict-ref cfg 'device 'cpu)
-            dtype          (dict-ref cfg 'dtype 'float32))
-      (unless (dict-ref cfg 'lazy? #f)
-        (self 'reset-parameters!))))
-  (method (reset-parameters!)
-    (setq weight (((tensor-mul (tensor-randn (list num-embeddings embedding-dim)) 0.02) 'to dtype device) 'requires-grad! #t))
-    self)
-  (method (set-weight! t)
-    (setq weight t device (t 'device) dtype (t 'dtype))
-    self)
-  (method (move-own-parameters! dev)
-    (when (tensor? weight) (setq weight (%nn-leaf-tensor weight dev)))
-    self)
-  (method (own-parameters) (if (tensor? weight) (list weight) '()))
-  (method (forward idx)
-    (nn-embedding idx weight)))
-
-;; -------------------- 2. Rotary Position Embeddings (RoPE) --------------------
-
-(define (%llm-rotate-half x)
-  (let* ((d  (quotient (x 'size -1) 2))
-         (x1 (x 'narrow -1 0 d))
-         (x2 (x 'narrow -1 d d)))
-    (tensor-cat (list (- x2) x1) -1)))
-
-(define (%llm-apply-rope x cos-t sin-t)
-  ;; x: [B, n_heads, T, head_dim], cos-t/sin-t: [1, 1, T, head_dim]
-  (+ (* x cos-t) (* (%llm-rotate-half x) sin-t)))
-
-(define-class RoPECache ()
-  "Precomputed Rotary Position Embedding (cos, sin) cache supporting standard RoPE,
-Llama 3 smooth frequency scaling, and linear position scaling."
-  (fields max-len head-dim theta device dtype cos-cache sin-cache)
-  (constructor (mlen hdim th . opts)
-    (let* ((cfg     (%nn-parse-opts opts '((device . cpu) (dtype . float32) (rope-scaling . #f))))
-           (dev     (dict-ref cfg 'device 'cpu))
-           (dt      (dict-ref cfg 'dtype 'float32))
-           (scaling (dict-ref cfg 'rope-scaling #f)))
-      (setq max-len  mlen
-            head-dim hdim
-            theta    (* 1.0 th)
-            device   dev
-            dtype    dt)
-      (self '%build! scaling)))
-  (method (%build! scaling)
-    (no-grad
-      (let* ((idx      (tensor-arange 0 head-dim 2 'dtype 'float32 'device device))
-             (inv-freq (exp (* (- (/ idx (* 1.0 head-dim))) (log theta))))
-             ;; Optional Llama 3 frequency scaling (`rope_type = "llama3"`)
-             (inv-f2   (if (and (dict? scaling)
-                                (let ((rt (or (dict-ref scaling "rope_type" #f)
-                                              (dict-ref scaling "type" #f))))
-                                  (and (string? rt) (string=? rt "llama3"))))
-                           (let* ((factor  (* 1.0 (dict-ref scaling "factor" 8.0)))
-                                  (lo-fac  (* 1.0 (dict-ref scaling "low_freq_factor" 1.0)))
-                                  (hi-fac  (* 1.0 (dict-ref scaling "high_freq_factor" 4.0)))
-                                  (old-ctx (* 1.0 (dict-ref scaling "original_max_position_embeddings" 8192.0)))
-                                  (lo-wl   (/ old-ctx lo-fac))
-                                  (hi-wl   (/ old-ctx hi-fac))
-                                  (pi2     6.283185307179586)
-                                  (vals    ((inv-freq 'to 'cpu) '->list))
-                                  (scaled  (map (lambda (f)
-                                                  (let ((wl (/ pi2 f)))
-                                                    (cond
-                                                      ((< wl hi-wl) f)
-                                                      ((> wl lo-wl) (/ f factor))
-                                                      (else
-                                                       (let ((sm (/ (- (/ old-ctx wl) lo-fac) (- hi-fac lo-fac))))
-                                                         (+ (* (- 1.0 sm) (/ f factor)) (* sm f)))))))
-                                                vals)))
-                             (tensor scaled 'dtype 'float32 'device device))
-                           inv-freq))
-             (pos-raw  (tensor-arange 0 max-len 'dtype 'float32 'device device))
-             (pos      (if (and (dict? scaling)
-                                (let ((rt (or (dict-ref scaling "rope_type" #f)
-                                              (dict-ref scaling "type" #f))))
-                                  (and (string? rt) (string=? rt "linear"))))
-                           (/ pos-raw (* 1.0 (dict-ref scaling "factor" 1.0)))
-                           pos-raw))
-             (freqs    (tensor-outer pos inv-f2))
-             (emb      (tensor-cat (list freqs freqs) -1)))
-        (setq cos-cache (((cos emb) 'to dtype) 'reshape (list 1 1 max-len head-dim))
-              sin-cache (((sin emb) 'to dtype) 'reshape (list 1 1 max-len head-dim)))))
-    self)
-  (method (slice start-pos seq-len)
-    "Return `(cons cos sin)` slices of shape `[1, 1, seq-len, head-dim]`."
-    (when (> (+ start-pos seq-len) max-len)
-      (error (format "RoPECache: position ~a exceeds max-len ~a (pass larger 'max-seq-len)"
-                     (+ start-pos seq-len) max-len)))
-    (cons (cos-cache 'narrow 2 start-pos seq-len)
-          (sin-cache 'narrow 2 start-pos seq-len)))
-  (method (to! dev . rest)
-    (let ((dt (if (pair? rest) (car rest) dtype)))
-      (setq device dev dtype dt
-            cos-cache (cos-cache 'to dt dev)
-            sin-cache (sin-cache 'to dt dev)))
-    self))
-
-;; -------------------- 3. Grouped-Query Attention (GQA) + KV-Cache --------------------
+;; -------------------- 1. Attention Helpers & GQA --------------------
 
 (define (%llm-repeat-kv x n-rep)
   (if (= n-rep 1)
@@ -203,36 +34,56 @@ Llama 3 smooth frequency scaling, and linear position scaling."
          'reshape (list B (* kv n-rep) S D)))))
 
 (define (%llm-make-causal-mask T S start-pos sliding-window dev dtype)
-  ;; Additive attention mask [1, 1, T, S] with 0.0 for allowed and -1e9 for masked.
-  (let* ((rows  (tensor-arange start-pos (+ start-pos T) 'dtype 'int64 'device dev))
-         (cols  (tensor-arange 0 S 'dtype 'int64 'device dev))
-         (r2    (rows 'reshape (list T 1)))
-         (c2    (cols 'reshape (list 1 S)))
-         (allow (tensor-le c2 r2))
+  (let* ((rows   (tensor-arange start-pos (+ start-pos T) 'dtype 'int64 'device dev))
+         (cols   (tensor-arange 0 S 'dtype 'int64 'device dev))
+         (r2     (rows 'reshape (list T 1)))
+         (c2     (cols 'reshape (list 1 S)))
+         (allow  (tensor-le c2 r2))
          (allow2 (if (and sliding-window (> sliding-window 0))
                      (tensor-logical-and allow (tensor-gt c2 (- r2 sliding-window)))
                      allow))
-         (zeros (tensor-zeros (list T S) 'dtype dtype 'device dev))
+         (zeros  (tensor-zeros (list T S) 'dtype dtype 'device dev))
          (neginf (tensor-full (list T S) -1e9 'dtype dtype 'device dev)))
     ((tensor-where allow2 zeros neginf) 'reshape (list 1 1 T S))))
 
+(define (%llm-softcap-attention q k v start-pos sliding-window softcap scale)
+  ;; Explicit SDPA path supporting Gemma 2 attention logit softcapping: cap * tanh(scores / cap)
+  (let* ((T      (q 'size 2))
+         (S      (k 'size 2))
+         (scores (* (tensor-matmul q (k 'transpose -2 -1)) scale))
+         (capped (if (and softcap (> softcap 0.0))
+                     (* (nn-tanh (/ scores softcap)) softcap)
+                     scores))
+         (mask   (if (or (> T 1) (and sliding-window (> sliding-window 0)))
+                     (%llm-make-causal-mask T S start-pos sliding-window (q 'device) (q 'dtype))
+                     #f))
+         (masked (if mask (+ capped mask) capped))
+         (probs  ((nn-softmax (masked 'to 'float32) -1) 'to (q 'dtype))))
+    (tensor-matmul probs v)))
+
 (define-class GQAAttention (Module)
-  "Grouped-Query Self-Attention with RoPE, optional QK-RMSNorm (Qwen3), optional QKV bias (Qwen2),
-optional sliding window (Mistral), and incremental KV-cache."
+  "Grouped-Query Self-Attention with RoPE, optional QK-RMSNorm (Qwen3 / Gemma 3),
+optional QKV bias (Qwen2), optional sliding window (Mistral / Gemma 2/3),
+optional Gemma logit softcapping, and incremental KV-cache."
   (fields hidden-size n-heads n-kv-heads head-dim qkv-bias? qk-norm? sliding-window
+          attn-softcap attn-scale
           q-proj k-proj v-proj o-proj q-norm k-norm)
   (constructor (hsize nh nkv hdim . opts)
     (assert (= (modulo nh nkv) 0) "GQAAttention: num-heads must be divisible by num-kv-heads")
     (let* ((cfg    (%nn-parse-opts opts '((qkv-bias? . #f) (qk-norm? . #f) (rms-eps . 1e-6)
-                                          (sliding-window . #f) (device . cpu) (dtype . float32)
-                                          (lazy? . #f))))
+                                          (gemma-norm? . #f) (sliding-window . #f)
+                                          (attn-softcap . #f) (attn-scale . #f)
+                                          (device . cpu) (dtype . float32) (lazy? . #f))))
            (dev    (dict-ref cfg 'device 'cpu))
            (dt     (dict-ref cfg 'dtype 'float32))
            (lazy?  (dict-ref cfg 'lazy? #f))
            (qbias  (dict-ref cfg 'qkv-bias? #f))
            (qkn    (dict-ref cfg 'qk-norm? #f))
            (eps    (dict-ref cfg 'rms-eps 1e-6))
-           (sw     (dict-ref cfg 'sliding-window #f)))
+           (gnorm? (dict-ref cfg 'gemma-norm? #f))
+           (sw     (dict-ref cfg 'sliding-window #f))
+           (scap   (dict-ref cfg 'attn-softcap #f))
+           (asc    (or (dict-ref cfg 'attn-scale #f) (/ 1.0 (sqrt (* 1.0 hdim))))))
       (setq hidden-size    hsize
             n-heads        nh
             n-kv-heads     nkv
@@ -240,13 +91,15 @@ optional sliding window (Mistral), and incremental KV-cache."
             qkv-bias?      qbias
             qk-norm?       qkn
             sliding-window sw
+            attn-softcap   scap
+            attn-scale     (* 1.0 asc)
             device         dev
             q-proj (LLMLinear hsize (* nh hdim)  'bias qbias 'device dev 'dtype dt 'lazy? lazy?)
             k-proj (LLMLinear hsize (* nkv hdim) 'bias qbias 'device dev 'dtype dt 'lazy? lazy?)
             v-proj (LLMLinear hsize (* nkv hdim) 'bias qbias 'device dev 'dtype dt 'lazy? lazy?)
             o-proj (LLMLinear (* nh hdim) hsize  'bias #f    'device dev 'dtype dt 'lazy? lazy?)
-            q-norm (if qkn (LLMRMSNorm hdim 'eps eps 'device dev 'dtype dt 'lazy? lazy?) #f)
-            k-norm (if qkn (LLMRMSNorm hdim 'eps eps 'device dev 'dtype dt 'lazy? lazy?) #f))))
+            q-norm (if qkn (LLMRMSNorm hdim 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?) #f)
+            k-norm (if qkn (LLMRMSNorm hdim 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?) #f))))
   (method (submodules)
     (let ((base (list q-proj k-proj v-proj o-proj)))
       (if qk-norm? (append base (list q-norm k-norm)) base)))
@@ -258,12 +111,10 @@ optional sliding window (Mistral), and incremental KV-cache."
            (q-raw ((q-proj x) 'reshape (list B T n-heads head-dim)))
            (k-raw ((k-proj x) 'reshape (list B T n-kv-heads head-dim)))
            (v     (((v-proj x) 'reshape (list B T n-kv-heads head-dim)) 'transpose 1 2))
-           ;; Qwen3 per-head QK-RMSNorm applied over head_dim before RoPE
            (q-n   (if q-norm (q-norm q-raw) q-raw))
            (k-n   (if k-norm (k-norm k-raw) k-raw))
            (q     (%llm-apply-rope (q-n 'transpose 1 2) cos-t sin-t))
            (k     (%llm-apply-rope (k-n 'transpose 1 2) cos-t sin-t)))
-      ;; Update per-layer KV-cache (pair `(k . v)` mutated in place)
       (when kv-cache
         (let ((prev-k (car kv-cache))
               (prev-v (cdr kv-cache)))
@@ -276,12 +127,12 @@ optional sliding window (Mistral), and incremental KV-cache."
              (n-rep  (quotient n-heads n-kv-heads))
              (k-full (%llm-repeat-kv k n-rep))
              (v-full (%llm-repeat-kv v n-rep))
-             (use-fast-causal? (and (> T 1) (= start-pos 0) (not sliding-window)))
-             (use-decode-fast? (and (= T 1) (or (not sliding-window) (<= S sliding-window))))
              (y (cond
-                  (use-fast-causal?
+                  ((and attn-softcap (> attn-softcap 0.0))
+                   (%llm-softcap-attention q k-full v-full start-pos sliding-window attn-softcap attn-scale))
+                  ((and (> T 1) (= start-pos 0) (not sliding-window))
                    (nn-scaled-dot-product-attention q k-full v-full #f #t))
-                  (use-decode-fast?
+                  ((and (= T 1) (or (not sliding-window) (<= S sliding-window)))
                    (nn-scaled-dot-product-attention q k-full v-full #f #f))
                   (else
                    (let ((mask (%llm-make-causal-mask T S start-pos sliding-window (q 'device) (q 'dtype))))
@@ -289,60 +140,261 @@ optional sliding window (Mistral), and incremental KV-cache."
              (merged (((y 'transpose 1 2) 'contiguous) 'reshape (list B T (* n-heads head-dim)))))
         (o-proj merged)))))
 
-;; -------------------- 4. SwiGLU MLP & Decoder Block --------------------
+;; -------------------- 2. DeepSeek Multi-Head Latent Attention (MLA) --------------------
+
+(define-class MLAAttention (Module)
+  "DeepSeek-V2 / DeepSeek-V3 Multi-Head Latent Attention (MLA):
+Compresses KV into a low-rank latent `c_kv` (`kv-lora-rank`) with decoupled RoPE (`qk-rope-head-dim`),
+reducing KV-cache memory by 8-16x while supporting full autograd and incremental caching."
+  (fields hidden-size n-heads q-lora-rank kv-lora-rank qk-nope-dim qk-rope-dim v-head-dim
+          q-proj q-a-proj q-a-norm q-b-proj
+          kv-a-proj kv-a-norm kv-b-proj o-proj)
+  (constructor (hsize nh kv-rank nope-d rope-d v-d . opts)
+    (let* ((cfg    (%nn-parse-opts opts '((q-lora-rank . #f) (rms-eps . 1e-6)
+                                          (device . cpu) (dtype . float32) (lazy? . #f))))
+           (q-rank (dict-ref cfg 'q-lora-rank #f))
+           (eps    (dict-ref cfg 'rms-eps 1e-6))
+           (dev    (dict-ref cfg 'device 'cpu))
+           (dt     (dict-ref cfg 'dtype 'float32))
+           (lazy?  (dict-ref cfg 'lazy? #f))
+           (q-hdim (+ nope-d rope-d)))
+      (setq hidden-size  hsize
+            n-heads      nh
+            q-lora-rank  q-rank
+            kv-lora-rank kv-rank
+            qk-nope-dim  nope-d
+            qk-rope-dim  rope-d
+            v-head-dim   v-d
+            device       dev
+            q-proj    (if q-rank #f (LLMLinear hsize (* nh q-hdim) 'bias #f 'device dev 'dtype dt 'lazy? lazy?))
+            q-a-proj  (if q-rank (LLMLinear hsize q-rank 'bias #f 'device dev 'dtype dt 'lazy? lazy?) #f)
+            q-a-norm  (if q-rank (LLMRMSNorm q-rank 'eps eps 'device dev 'dtype dt 'lazy? lazy?) #f)
+            q-b-proj  (if q-rank (LLMLinear q-rank (* nh q-hdim) 'bias #f 'device dev 'dtype dt 'lazy? lazy?) #f)
+            kv-a-proj (LLMLinear hsize (+ kv-rank rope-d) 'bias #f 'device dev 'dtype dt 'lazy? lazy?)
+            kv-a-norm (LLMRMSNorm kv-rank 'eps eps 'device dev 'dtype dt 'lazy? lazy?)
+            kv-b-proj (LLMLinear kv-rank (* nh (+ nope-d v-d)) 'bias #f 'device dev 'dtype dt 'lazy? lazy?)
+            o-proj    (LLMLinear (* nh v-d) hsize 'bias #f 'device dev 'dtype dt 'lazy? lazy?))))
+  (method (submodules)
+    (let ((base (list kv-a-proj kv-a-norm kv-b-proj o-proj)))
+      (if q-lora-rank
+          (append (list q-a-proj q-a-norm q-b-proj) base)
+          (cons q-proj base))))
+  (method (forward x cos-t sin-t . rest)
+    (let* ((kv-cache  (if (>= (length rest) 1) (car rest) #f))
+           (start-pos (if (>= (length rest) 2) (cadr rest) 0))
+           (B      (x 'size 0))
+           (T      (x 'size 1))
+           (q-hdim (+ qk-nope-dim qk-rope-dim))
+           (q-flat (if q-lora-rank (q-b-proj (q-a-norm (q-a-proj x))) (q-proj x)))
+           (q-all  ((q-flat 'reshape (list B T n-heads q-hdim)) 'transpose 1 2))
+           (q-nope (q-all 'narrow -1 0 qk-nope-dim))
+           (q-rope (%llm-apply-rope (q-all 'narrow -1 qk-nope-dim qk-rope-dim) cos-t sin-t))
+           (q      (tensor-cat (list q-nope q-rope) -1))
+           ;; Compressed KV latent + shared RoPE key
+           (kv-a   (kv-a-proj x))
+           (c-kv   (kv-a-norm (kv-a 'narrow -1 0 kv-lora-rank)))
+           (k-pe-0 (((kv-a 'narrow -1 kv-lora-rank qk-rope-dim) 'reshape (list B T 1 qk-rope-dim)) 'transpose 1 2))
+           (k-pe   (%llm-apply-rope k-pe-0 cos-t sin-t))
+           (kv-b   (((kv-b-proj c-kv) 'reshape (list B T n-heads (+ qk-nope-dim v-head-dim))) 'transpose 1 2))
+           (k-nope (kv-b 'narrow -1 0 qk-nope-dim))
+           (v      (kv-b 'narrow -1 qk-nope-dim v-head-dim))
+           (k      (tensor-cat (list k-nope (k-pe 'expand (list B n-heads T qk-rope-dim))) -1)))
+      (when kv-cache
+        (let ((prev-k (car kv-cache))
+              (prev-v (cdr kv-cache)))
+          (when prev-k
+            (setq k (tensor-cat (list prev-k k) 2)
+                  v (tensor-cat (list prev-v v) 2)))
+          (set-car! kv-cache k)
+          (set-cdr! kv-cache v)))
+      (let* ((S (k 'size 2))
+             (y (cond
+                  ((and (> T 1) (= start-pos 0))
+                   (nn-scaled-dot-product-attention q k v #f #t))
+                  ((= T 1)
+                   (nn-scaled-dot-product-attention q k v #f #f))
+                  (else
+                   (let ((mask (%llm-make-causal-mask T S start-pos #f (q 'device) (q 'dtype))))
+                     (nn-scaled-dot-product-attention q k v mask #f)))))
+             (merged (((y 'transpose 1 2) 'contiguous) 'reshape (list B T (* n-heads v-head-dim)))))
+        (o-proj merged)))))
+
+;; -------------------- 3. Dense SwiGLU / GeGLU & Sparse MoE MLP --------------------
 
 (define-class LLMSwiGLU (Module)
-  "Gated SwiGLU feed-forward network: `down(silu(gate(x)) * up(x))`."
-  (fields hidden-size intermediate-size w-gate w-up w-down)
+  "Gated MLP: `down(act(gate(x)) * up(x))` with `'act 'silu` (SwiGLU, default) or `'gelu` (GeGLU for Gemma 2/3)."
+  (fields hidden-size intermediate-size act-kind w-gate w-up w-down)
   (constructor (hsize inter . opts)
-    (let* ((cfg   (%nn-parse-opts opts '((device . cpu) (dtype . float32) (lazy? . #f))))
+    (let* ((cfg   (%nn-parse-opts opts '((act . silu) (device . cpu) (dtype . float32) (lazy? . #f))))
            (dev   (dict-ref cfg 'device 'cpu))
            (dt    (dict-ref cfg 'dtype 'float32))
            (lazy? (dict-ref cfg 'lazy? #f)))
       (setq hidden-size       hsize
             intermediate-size inter
+            act-kind          (dict-ref cfg 'act 'silu)
             device            dev
             w-gate (LLMLinear hsize inter 'bias #f 'device dev 'dtype dt 'lazy? lazy?)
             w-up   (LLMLinear hsize inter 'bias #f 'device dev 'dtype dt 'lazy? lazy?)
             w-down (LLMLinear inter hsize 'bias #f 'device dev 'dtype dt 'lazy? lazy?))))
   (method (submodules) (list w-gate w-up w-down))
   (method (forward x)
-    (w-down (* (nn-silu (w-gate x)) (w-up x)))))
+    (let ((g (if (eq? act-kind 'gelu) (nn-gelu (w-gate x)) (nn-silu (w-gate x)))))
+      (w-down (* g (w-up x))))))
+
+(define-class SparseMoEMLP (Module)
+  "Sparse Mixture-of-Experts FFN (Qwen3-MoE, Mixtral, DeepSeek-V3, GPT-OSS).
+Routes each token to `top-k` of `num-experts` SwiGLU experts via a learned router,
+supports optional always-active `shared-expert`, and records Switch-Transformer
+auxiliary load-balancing loss in field `last-aux-loss`."
+  (fields hidden-size moe-intermediate num-experts top-k norm-topk-prob?
+          router experts shared-expert (last-aux-loss #f))
+  (constructor (hsize moe-inter n-exp k . opts)
+    (let* ((cfg    (%nn-parse-opts opts '((shared-intermediate . #f) (norm-topk-prob? . #t)
+                                          (act . silu) (device . cpu) (dtype . float32) (lazy? . #f))))
+           (dev    (dict-ref cfg 'device 'cpu))
+           (dt     (dict-ref cfg 'dtype 'float32))
+           (lazy?  (dict-ref cfg 'lazy? #f))
+           (act    (dict-ref cfg 'act 'silu))
+           (sh-int (dict-ref cfg 'shared-intermediate #f)))
+      (setq hidden-size      hsize
+            moe-intermediate moe-inter
+            num-experts      n-exp
+            top-k            k
+            norm-topk-prob?  (dict-ref cfg 'norm-topk-prob? #t)
+            device           dev
+            router  (LLMLinear hsize n-exp 'bias #f 'device dev 'dtype dt 'lazy? lazy?)
+            experts (let lp ((i 0) (acc '()))
+                      (if (>= i n-exp)
+                          (reverse acc)
+                          (lp (+ i 1) (cons (LLMSwiGLU hsize moe-inter 'act act 'device dev 'dtype dt 'lazy? lazy?) acc))))
+            shared-expert (if (and sh-int (> sh-int 0))
+                              (LLMSwiGLU hsize sh-int 'act act 'device dev 'dtype dt 'lazy? lazy?)
+                              #f))))
+  (method (submodules)
+    (let ((base (cons router experts)))
+      (if shared-expert (append base (list shared-expert)) base)))
+  (method (forward x)
+    ;; x: [B, T, H]
+    (let* ((B   (x 'size 0))
+           (T   (x 'size 1))
+           (H   (x 'size 2))
+           (N   (* B T))
+           (xf  (x 'reshape (list N H)))
+           (r-logits (router xf))                          ; [N, E]
+           (r-probs  ((nn-softmax (r-logits 'to 'float32) -1) 'to (x 'dtype)))
+           (tk       (r-probs 'topk top-k -1))
+           (tk-w0    (car tk))                             ; [N, K]
+           (tk-idx   (cadr tk))                            ; [N, K] int64
+           (tk-w     (if norm-topk-prob?
+                         (/ tk-w0 (+ (tk-w0 'sum -1 #t) 1e-9))
+                         tk-w0))
+           ;; Compute auxiliary load-balancing loss (E * sum(f_i * P_i))
+           (mean-p   ((r-probs 'to 'float32) 'mean 0))     ; [E]
+           (out-acc  (tensor-zeros (list N H) 'dtype (x 'dtype) 'device (x 'device)))
+           (frac-acc '()))
+      ;; Dispatch each expert cleanly (fully autograd-compatible, handles sparse activation)
+      (let lp ((e 0) (es experts))
+        (when (pair? es)
+          (let* ((exp-mod (car es))
+                 ;; Mask [N, K] where selected expert == e
+                 (mask-k  (tensor-eq tk-idx e))            ; [N, K] bool
+                 (w-e     ((* tk-w (mask-k 'to (x 'dtype))) 'sum -1 #t)) ; [N, 1]
+                 (hit     ((mask-k 'to 'float32) 'sum)))
+            (set! frac-acc (cons (/ (hit 'item) (* 1.0 (max 1 (* N top-k)))) frac-acc))
+            (when (> (hit 'item) 0.0)
+              (setq out-acc (+ out-acc (* (exp-mod xf) w-e)))))
+          (lp (+ e 1) (cdr es))))
+      (let ((f-t (tensor (reverse frac-acc) 'dtype 'float32 'device (x 'device))))
+        (setq last-aux-loss (* (* 1.0 num-experts) ((* f-t mean-p) 'sum))))
+      (let ((routed (out-acc 'reshape (list B T H))))
+        (if shared-expert
+            (+ routed (shared-expert x))
+            routed)))))
+
+;; -------------------- 4. Unified Decoder Block (Dense / Gemma / MoE / MLA) --------------------
 
 (define-class LLMDecoderBlock (Module)
-  "Pre-RMSNorm Transformer decoder block (`RMSNorm -> GQA -> + -> RMSNorm -> SwiGLU -> +`)."
-  (fields ln1 attn ln2 mlp)
+  "Unified Transformer Decoder Block supporting:
+- Standard Pre-RMSNorm + GQA + SwiGLU (Llama 3, Qwen2/2.5, Qwen3, Mistral, Phi-3/4)
+- Gemma 2/3 Pre+Post-Norms (`pre_feedforward_layernorm` / `post_feedforward_layernorm`) + GeGLU + softcap
+- Sparse MoE FFN (`SparseMoEMLP`) for Qwen3-MoE / Mixtral / DeepSeek-V3 / GPT-OSS
+- DeepSeek Multi-Head Latent Attention (`MLAAttention`)"
+  (fields ln1 attn post-attn-ln ln2 mlp post-ffn-ln gemma-post-norm? is-moe? is-mla? use-local-rope?)
   (constructor (hsize nh nkv hdim inter . opts)
-    (let* ((cfg   (%nn-parse-opts opts '((rms-eps . 1e-6) (qkv-bias? . #f) (qk-norm? . #f)
-                                         (sliding-window . #f) (device . cpu) (dtype . float32)
-                                         (lazy? . #f))))
-           (dev   (dict-ref cfg 'device 'cpu))
-           (dt    (dict-ref cfg 'dtype 'float32))
-           (lazy? (dict-ref cfg 'lazy? #f))
-           (eps   (dict-ref cfg 'rms-eps 1e-6)))
-      (setq device dev
-            ln1  (LLMRMSNorm hsize 'eps eps 'device dev 'dtype dt 'lazy? lazy?)
-            attn (GQAAttention hsize nh nkv hdim
-                               'qkv-bias? (dict-ref cfg 'qkv-bias? #f)
-                               'qk-norm?  (dict-ref cfg 'qk-norm? #f)
-                               'rms-eps   eps
-                               'sliding-window (dict-ref cfg 'sliding-window #f)
-                               'device dev 'dtype dt 'lazy? lazy?)
-            ln2  (LLMRMSNorm hsize 'eps eps 'device dev 'dtype dt 'lazy? lazy?)
-            mlp  (LLMSwiGLU hsize inter 'device dev 'dtype dt 'lazy? lazy?))))
-  (method (submodules) (list ln1 attn ln2 mlp))
+    (let* ((cfg    (%nn-parse-opts opts '((rms-eps . 1e-6) (qkv-bias? . #f) (qk-norm? . #f)
+                                          (sliding-window . #f) (gemma-norm? . #f) (gemma-post-norm? . #f)
+                                          (attn-softcap . #f) (attn-scale . #f) (mlp-act . silu)
+                                          (use-local-rope? . #f)
+                                          (num-experts . 0) (num-experts-per-tok . 2)
+                                          (moe-intermediate . #f) (shared-intermediate . #f)
+                                          (kv-lora-rank . #f) (q-lora-rank . #f)
+                                          (qk-nope-dim . 0) (qk-rope-dim . 0) (v-head-dim . 0)
+                                          (device . cpu) (dtype . float32) (lazy? . #f))))
+           (dev    (dict-ref cfg 'device 'cpu))
+           (dt     (dict-ref cfg 'dtype 'float32))
+           (lazy?  (dict-ref cfg 'lazy? #f))
+           (eps    (dict-ref cfg 'rms-eps 1e-6))
+           (gnorm? (dict-ref cfg 'gemma-norm? #f))
+           (gpost? (dict-ref cfg 'gemma-post-norm? #f))
+           (n-exp  (dict-ref cfg 'num-experts 0))
+           (kv-lr  (dict-ref cfg 'kv-lora-rank #f))
+           (act    (dict-ref cfg 'mlp-act 'silu)))
+      (setq device           dev
+            gemma-post-norm? gpost?
+            is-moe?          (> n-exp 0)
+            is-mla?          (and kv-lr (> kv-lr 0))
+            use-local-rope?  (dict-ref cfg 'use-local-rope? #f)
+            ln1  (LLMRMSNorm hsize 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?)
+            attn (if (and kv-lr (> kv-lr 0))
+                     (MLAAttention hsize nh kv-lr
+                                   (dict-ref cfg 'qk-nope-dim (quotient hdim 2))
+                                   (dict-ref cfg 'qk-rope-dim (quotient hdim 2))
+                                   (let ((vd (dict-ref cfg 'v-head-dim 0))) (if (> vd 0) vd hdim))
+                                   'q-lora-rank (dict-ref cfg 'q-lora-rank #f)
+                                   'rms-eps eps 'device dev 'dtype dt 'lazy? lazy?)
+                     (GQAAttention hsize nh nkv hdim
+                                   'qkv-bias? (dict-ref cfg 'qkv-bias? #f)
+                                   'qk-norm?  (dict-ref cfg 'qk-norm? #f)
+                                   'gemma-norm? gnorm?
+                                   'rms-eps   eps
+                                   'sliding-window (dict-ref cfg 'sliding-window #f)
+                                   'attn-softcap   (dict-ref cfg 'attn-softcap #f)
+                                   'attn-scale     (dict-ref cfg 'attn-scale #f)
+                                   'device dev 'dtype dt 'lazy? lazy?))
+            post-attn-ln (if gpost?
+                             (LLMRMSNorm hsize 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?)
+                             #f)
+            ln2  (LLMRMSNorm hsize 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?)
+            mlp  (if (> n-exp 0)
+                     (SparseMoEMLP hsize
+                                   (or (dict-ref cfg 'moe-intermediate #f) inter)
+                                   n-exp
+                                   (dict-ref cfg 'num-experts-per-tok 2)
+                                   'shared-intermediate (dict-ref cfg 'shared-intermediate #f)
+                                   'act act 'device dev 'dtype dt 'lazy? lazy?)
+                     (LLMSwiGLU hsize inter 'act act 'device dev 'dtype dt 'lazy? lazy?))
+            post-ffn-ln (if gpost?
+                            (LLMRMSNorm hsize 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?)
+                            #f))))
+  (method (submodules)
+    (let ((xs (list ln1 attn ln2 mlp)))
+      (when post-attn-ln (set! xs (append xs (list post-attn-ln))))
+      (when post-ffn-ln  (set! xs (append xs (list post-ffn-ln))))
+      xs))
   (method (forward x cos-t sin-t . rest)
     (let* ((kv-cache  (if (>= (length rest) 1) (car rest) #f))
            (start-pos (if (>= (length rest) 2) (cadr rest) 0))
-           (h (+ x (attn (ln1 x) cos-t sin-t kv-cache start-pos))))
-      (+ h (mlp (ln2 h))))))
+           (a-out     (attn (ln1 x) cos-t sin-t kv-cache start-pos))
+           (a-normed  (if post-attn-ln (post-attn-ln a-out) a-out))
+           (h         (+ x a-normed))
+           (m-out     (mlp (ln2 h)))
+           (m-normed  (if post-ffn-ln (post-ffn-ln m-out) m-out)))
+      (+ h m-normed))))
 
 ;; -------------------- 5. Sampling Helpers --------------------
 
 (define (%llm-sample-next-token logits-1d temperature top-k top-p rep-penalty seen-ids)
-  ;; logits-1d: 1D tensor of shape [V]
   (let* ((l32 ((logits-1d 'detach) 'to 'float32 'cpu)))
-    ;; Optional repetition penalty (Keskar et al. / HF standard)
     (when (and (> rep-penalty 1.0) (pair? seen-ids))
       (let ((uniq '()))
         (for-each (lambda (id) (unless (member id uniq) (set! uniq (cons id uniq)))) seen-ids)
@@ -352,7 +404,6 @@ optional sliding window (Mistral), and incremental KV-cache."
               (l32 'set! id (if (< v 0.0) (* v rep-penalty) (/ v rep-penalty)))))
           uniq)))
     (if (<= temperature 1e-5)
-        ;; Greedy argmax
         ((l32 'argmax) 'item)
         (let* ((scaled (/ l32 (* 1.0 temperature)))
                (V      (scaled 'size 0))
@@ -363,7 +414,6 @@ optional sliding window (Mistral), and incremental KV-cache."
                (probs  (nn-softmax vals 0))
                (p-list (probs '->list))
                (i-list (idxs '->list)))
-          ;; Top-p (nucleus) filtering
           (let* ((filtered
                   (if (and top-p (> top-p 0.0) (< top-p 1.0))
                       (let lp ((ps p-list) (is i-list) (cum 0.0) (ap '()) (ai '()))
@@ -386,109 +436,183 @@ optional sliding window (Mistral), and incremental KV-cache."
 ;; -------------------- 6. Full CausalLM Class --------------------
 
 (define-class CausalLM (Module)
-  "Unified modern decoder-only Causal Language Model (`Llama 3`, `Qwen2/2.5`, `Qwen3`, `Mistral`, `Ministral 3`).
-Supports full PyTorch autograd (training/fine-tuning) AND fast KV-cached autoregressive generation."
+  "Unified decoder-only Causal Language Model supporting:
+Llama 3, Qwen2/2.5, Qwen3, Qwen3-MoE, Mistral/Ministral 3, SmolLM2,
+Gemma 2/3, Phi-3/4, DeepSeek-V2/V3 (MLA + MoE), and GPT-OSS MoE."
   (fields config arch vocab-size hidden-size num-layers num-heads num-kv-heads
           head-dim intermediate-size rms-eps rope-theta max-seq-len
           tie-embeddings? qkv-bias? qk-norm? sliding-window dtype
-          tok-emb layers ln-f lm-head rope)
+          gemma-style? embed-scale final-logit-softcap num-experts is-mla?
+          tok-emb layers ln-f lm-head rope rope-local)
   (constructor (cfg-dict . opts)
-    (let* ((ocfg  (%nn-parse-opts opts '((device . cpu) (dtype . float32) (max-seq-len . #f) (lazy? . #f))))
-           (dev   (dict-ref ocfg 'device 'cpu))
-           (dt    (dict-ref ocfg 'dtype 'float32))
-           (lazy? (dict-ref ocfg 'lazy? #f))
-           (mtype (dict-ref cfg-dict "model_type" "llama"))
-           (vs    (dict-ref cfg-dict "vocab_size" 32000))
-           (hs    (dict-ref cfg-dict "hidden_size" 512))
-           (nl    (dict-ref cfg-dict "num_hidden_layers" 4))
-           (nh    (dict-ref cfg-dict "num_attention_heads" 8))
-           (nkv   (dict-ref cfg-dict "num_key_value_heads" nh))
-           (hdim  (dict-ref cfg-dict "head_dim" (quotient hs nh)))
-           (inter (dict-ref cfg-dict "intermediate_size" (* 4 hs)))
-           (eps   (* 1.0 (dict-ref cfg-dict "rms_norm_eps" 1e-6)))
-           (rth   (* 1.0 (dict-ref cfg-dict "rope_theta" 10000.0)))
-           (tie?  (dict-ref cfg-dict "tie_word_embeddings" #f))
-           (qbias (dict-ref cfg-dict "attention_bias" (string=? mtype "qwen2")))
-           (qkn?  (or (dict-ref cfg-dict "qk_norm" #f) (string=? mtype "qwen3")))
-           (sw    (let ((w (dict-ref cfg-dict "sliding_window" #f)))
-                    (if (and (integer? w) (> w 0)) w #f)))
-           (mpos  (or (dict-ref ocfg 'max-seq-len #f)
-                      (min 8192 (dict-ref cfg-dict "max_position_embeddings" 4096))))
-           (rscal (dict-ref cfg-dict "rope_scaling" #f)))
-      (setq config            cfg-dict
-            arch              mtype
-            vocab-size        vs
-            hidden-size       hs
-            num-layers        nl
-            num-heads         nh
-            num-kv-heads      nkv
-            head-dim          hdim
-            intermediate-size inter
-            rms-eps           eps
-            rope-theta        rth
-            max-seq-len       mpos
-            tie-embeddings?   (not (not tie?))
-            qkv-bias?         (not (not qbias))
-            qk-norm?          (not (not qkn?))
-            sliding-window    sw
-            device            dev
-            dtype             dt
+    (let* ((ocfg   (%nn-parse-opts opts '((device . cpu) (dtype . float32) (max-seq-len . #f) (lazy? . #f))))
+           (dev    (dict-ref ocfg 'device 'cpu))
+           (dt     (dict-ref ocfg 'dtype 'float32))
+           (lazy?  (dict-ref ocfg 'lazy? #f))
+           (mtype  (dict-ref cfg-dict "model_type" "llama"))
+           (gemma? (or (string=? mtype "gemma") (string=? mtype "gemma2")
+                       (string=? mtype "gemma3") (string=? mtype "gemma3_text")))
+           (gemma23? (or (string=? mtype "gemma2") (string=? mtype "gemma3") (string=? mtype "gemma3_text")))
+           (gemma3? (or (string=? mtype "gemma3") (string=? mtype "gemma3_text")))
+           (vs     (dict-ref cfg-dict "vocab_size" 32000))
+           (hs     (dict-ref cfg-dict "hidden_size" 512))
+           (nl     (dict-ref cfg-dict "num_hidden_layers" 4))
+           (nh     (dict-ref cfg-dict "num_attention_heads" 8))
+           (nkv    (dict-ref cfg-dict "num_key_value_heads" nh))
+           (hdim   (dict-ref cfg-dict "head_dim" (quotient hs nh)))
+           (inter  (dict-ref cfg-dict "intermediate_size" (* 4 hs)))
+           (eps    (* 1.0 (dict-ref cfg-dict "rms_norm_eps" 1e-6)))
+           (rscal  (or (dict-ref cfg-dict "rope_parameters" #f)
+                       (dict-ref cfg-dict "rope_scaling" #f)))
+           (rth    (* 1.0 (or (dict-ref cfg-dict "rope_theta" #f)
+                              (and (dict? rscal) (dict-ref rscal "rope_theta" #f))
+                              10000.0)))
+           (rth-loc (let ((lt (dict-ref cfg-dict "rope_local_base_freq" #f)))
+                      (if lt (* 1.0 lt) #f)))
+           (tie?   (dict-ref cfg-dict "tie_word_embeddings" (if gemma? #t #f)))
+           (qbias  (dict-ref cfg-dict "attention_bias" (string=? mtype "qwen2")))
+           (qkn?   (or (dict-ref cfg-dict "qk_norm" #f) (string=? mtype "qwen3")
+                       (string=? mtype "qwen3_moe") gemma3?))
+           (sw     (let ((w (dict-ref cfg-dict "sliding_window" #f)))
+                     (if (and (integer? w) (> w 0)) w #f)))
+           (mpos   (or (dict-ref ocfg 'max-seq-len #f)
+                       (min 8192 (dict-ref cfg-dict "max_position_embeddings" 4096))))
+           (ascap  (dict-ref cfg-dict "attn_logit_softcapping" #f))
+           (fscap  (dict-ref cfg-dict "final_logit_softcapping" #f))
+           (q-ps   (dict-ref cfg-dict "query_pre_attn_scalar" #f))
+           (ascale (if q-ps (/ 1.0 (sqrt (* 1.0 q-ps))) #f))
+           (act    (if gemma? 'gelu 'silu))
+           (escale (if gemma? (sqrt (* 1.0 hs)) 1.0))
+           ;; MoE fields
+           (n-exp  (or (dict-ref cfg-dict "num_experts" #f)
+                       (dict-ref cfg-dict "num_local_experts" #f)
+                       (dict-ref cfg-dict "n_routed_experts" 0)))
+           (exp-k  (or (dict-ref cfg-dict "num_experts_per_tok" #f)
+                       (dict-ref cfg-dict "top_k" 2)))
+           (moe-in (dict-ref cfg-dict "moe_intermediate_size" inter))
+           (sh-n   (dict-ref cfg-dict "n_shared_experts" 0))
+           (sh-in  (if (> sh-n 0) (* sh-n moe-in) #f))
+           (dense-first (dict-ref cfg-dict "first_k_dense_replace" 0))
+           ;; DeepSeek MLA fields
+           (kv-lr  (dict-ref cfg-dict "kv_lora_rank" #f))
+           (q-lr   (dict-ref cfg-dict "q_lora_rank" #f))
+           (nope-d (dict-ref cfg-dict "qk_nope_head_dim" 0))
+           (rope-d (dict-ref cfg-dict "qk_rope_head_dim" 0))
+           (v-hd   (dict-ref cfg-dict "v_head_dim" 0))
+           (rope-dim (if (and kv-lr (> rope-d 0)) rope-d hdim)))
+      (setq config              cfg-dict
+            arch                mtype
+            vocab-size          vs
+            hidden-size         hs
+            num-layers          nl
+            num-heads           nh
+            num-kv-heads        nkv
+            head-dim            hdim
+            intermediate-size   inter
+            rms-eps             eps
+            rope-theta          rth
+            max-seq-len         mpos
+            tie-embeddings?     (not (not tie?))
+            qkv-bias?           (not (not qbias))
+            qk-norm?            (not (not qkn?))
+            sliding-window      sw
+            gemma-style?        gemma?
+            embed-scale         escale
+            final-logit-softcap fscap
+            num-experts         n-exp
+            is-mla?             (and kv-lr (> kv-lr 0))
+            device              dev
+            dtype               dt
             tok-emb (LLMEmbedding vs hs 'device dev 'dtype dt 'lazy? lazy?)
             layers  (let lp ((i 0) (acc '()))
                       (if (>= i nl)
                           (reverse acc)
-                          (lp (+ i 1)
-                              (cons (LLMDecoderBlock hs nh nkv hdim inter
-                                                     'rms-eps eps
-                                                     'qkv-bias? qkv-bias?
-                                                     'qk-norm?  qk-norm?
-                                                     'sliding-window sw
-                                                     'device dev 'dtype dt 'lazy? lazy?)
-                                    acc))))
-            ln-f    (LLMRMSNorm hs 'eps eps 'device dev 'dtype dt 'lazy? lazy?)
-            lm-head (if tie-embeddings?
-                        #f
-                        (LLMLinear hs vs 'bias #f 'device dev 'dtype dt 'lazy? lazy?))
-            rope    (RoPECache mpos hdim rth 'device dev 'dtype dt 'rope-scaling rscal))))
+                          (let* ((local-layer? (cond
+                                                 ((string=? mtype "gemma2") (= (modulo i 2) 0))
+                                                 (gemma3? (not (= (modulo (+ i 1) 6) 0)))
+                                                 (else #f)))
+                                 (layer-sw     (if gemma23? (if local-layer? sw #f) sw))
+                                 (layer-nexp   (if (and (> n-exp 0) (>= i dense-first)) n-exp 0)))
+                            (lp (+ i 1)
+                                (cons (LLMDecoderBlock hs nh nkv hdim inter
+                                                       'rms-eps eps
+                                                       'qkv-bias? qkv-bias?
+                                                       'qk-norm?  qk-norm?
+                                                       'gemma-norm? gemma?
+                                                       'gemma-post-norm? gemma23?
+                                                       'sliding-window layer-sw
+                                                       'attn-softcap ascap
+                                                       'attn-scale ascale
+                                                       'mlp-act act
+                                                       'use-local-rope? (and rth-loc local-layer?)
+                                                       'num-experts layer-nexp
+                                                       'num-experts-per-tok exp-k
+                                                       'moe-intermediate moe-in
+                                                       'shared-intermediate sh-in
+                                                       'kv-lora-rank kv-lr
+                                                       'q-lora-rank q-lr
+                                                       'qk-nope-dim nope-d
+                                                       'qk-rope-dim rope-d
+                                                       'v-head-dim v-hd
+                                                       'device dev 'dtype dt 'lazy? lazy?)
+                                      acc)))))
+            ln-f       (LLMRMSNorm hs 'eps eps 'add-unit-offset? gemma? 'device dev 'dtype dt 'lazy? lazy?)
+            lm-head    (if tie-embeddings?
+                           #f
+                           (LLMLinear hs vs 'bias #f 'device dev 'dtype dt 'lazy? lazy?))
+            rope       (RoPECache mpos rope-dim rth 'device dev 'dtype dt 'rope-scaling rscal)
+            rope-local (if rth-loc
+                           (RoPECache mpos rope-dim rth-loc 'device dev 'dtype dt)
+                           #f))))
 
   (method (submodules)
     (let ((base (cons tok-emb (append layers (list ln-f)))))
       (if lm-head (append base (list lm-head)) base)))
 
   (method (make-kv-cache)
-    "Allocate a fresh empty per-layer KV-cache list for incremental generation."
     (let lp ((i 0) (acc '()))
       (if (>= i num-layers) acc (lp (+ i 1) (cons (cons #f #f) acc)))))
 
-  (method (forward-cached input-ids kv-caches start-pos)
-    "Run forward pass on `[B, T]` integer token tensor with optional per-layer `kv-caches` and `start-pos`.
-Returns logits `[B, T, vocab-size]`."
-    (let* ((T    (input-ids 'size 1))
-           (cs   (rope 'slice start-pos T))
-           (cos-t (car cs))
-           (sin-t (cdr cs))
-           (h    (tok-emb input-ids)))
+  (method (aux-loss)
+    "Return summed MoE auxiliary load-balancing loss across all MoE layers (or 0.0 if dense)."
+    (let lp ((ls layers) (acc #f))
+      (if (null? ls)
+          (or acc (tensor-zeros '(1) 'dtype 'float32 'device device))
+          (let* ((blk (car ls))
+                 (m   (field blk 'mlp))
+                 (al  (and (field blk 'is-moe?) (field m 'last-aux-loss))))
+            (lp (cdr ls) (if al (if acc (+ acc al) al) acc))))))
+
+  (method (forward-embeds h kv-caches start-pos)
+    "Run decoder stack starting from pre-computed input embeddings `h` (`[B, T, H]`).
+Used directly by VLMs (LLaVA, Qwen2.5-VL, PaliGemma, InternVL) to splice visual tokens!"
+    (let* ((T      (h 'size 1))
+           (cs-g   (rope 'slice start-pos T))
+           (cs-loc (if rope-local (rope-local 'slice start-pos T) cs-g)))
       (let lp ((ls layers) (cs-list (or kv-caches '())))
         (when (pair? ls)
-          (let ((kvc (if (pair? cs-list) (car cs-list) #f)))
-            (setq h ((car ls) h cos-t sin-t kvc start-pos))
+          (let* ((blk (car ls))
+                 (kvc (if (pair? cs-list) (car cs-list) #f))
+                 (cs  (if (field blk 'use-local-rope?) cs-loc cs-g)))
+            (setq h (blk h (car cs) (cdr cs) kvc start-pos))
             (lp (cdr ls) (if (pair? cs-list) (cdr cs-list) '())))))
       (setq h (ln-f h))
-      (if lm-head
-          (lm-head h)
-          (nn-linear h (field tok-emb 'weight)))))
+      (let ((logits (if lm-head
+                        (lm-head h)
+                        (nn-linear h (field tok-emb 'weight)))))
+        (if (and final-logit-softcap (> final-logit-softcap 0.0))
+            (* (nn-tanh (/ logits final-logit-softcap)) final-logit-softcap)
+            logits))))
+
+  (method (forward-cached input-ids kv-caches start-pos)
+    (let* ((h0 (tok-emb input-ids))
+           (h  (if (= embed-scale 1.0) h0 (* h0 embed-scale))))
+      (self 'forward-embeds h kv-caches start-pos)))
 
   (method (forward input-ids)
-    "Full sequence forward pass (no KV-cache, autograd-compatible): `[B, T] -> [B, T, vocab-size]`."
     (self 'forward-cached input-ids #f 0))
 
   (method (generate prompt-ids . opts)
-    "Autoregressively generate tokens using the incremental KV-cache.
-`prompt-ids` may be a list of ints or a 1D/2D Tensor.
-Options:
-  `'max-new-tokens 64`   `'temperature 0.7`   `'top-k 40`   `'top-p 0.9`
-  `'repetition-penalty 1.0`   `'eos-ids '()`   `'on-token #f` (called with `(on-token token-id)` per step)
-Returns the full list of `(append prompt-ids generated-ids)`."
     (let* ((cfg    (%nn-parse-opts opts '((max-new-tokens . 64) (temperature . 0.7)
                                           (top-k . 40) (top-p . 0.9) (repetition-penalty . 1.0)
                                           (eos-ids . ()) (on-token . #f))))
@@ -499,21 +623,17 @@ Returns the full list of `(append prompt-ids generated-ids)`."
            (rpen   (* 1.0 (dict-ref cfg 'repetition-penalty 1.0)))
            (eoses  (dict-ref cfg 'eos-ids '()))
            (on-tok (dict-ref cfg 'on-token #f))
-           (p-list (if (tensor? prompt-ids)
-                       ((prompt-ids 'flatten) '->list)
-                       prompt-ids))
+           (p-list (if (tensor? prompt-ids) ((prompt-ids 'flatten) '->list) prompt-ids))
            (n-p    (length p-list))
            (kvc    (self 'make-kv-cache)))
       (assert (> n-p 0) "CausalLM.generate: prompt-ids must be non-empty")
       (no-grad
-        ;; 1. Prefill full prompt in one parallel forward pass
         (let* ((p-t    ((tensor p-list 'dtype 'int64 'device device) 'reshape (list 1 n-p)))
                (logits (self 'forward-cached p-t kvc 0))
                (last-l ((logits 'select 0 0) 'select 0 (- n-p 1)))
                (next   (%llm-sample-next-token last-l temp topk topp rpen p-list))
                (gen    '())
                (all    p-list))
-          ;; 2. Incremental 1-token KV-cached decode loop
           (let lp ((step 0) (pos n-p) (tok next))
             (cond
               ((or (>= step max-nt) (member tok eoses))
@@ -524,23 +644,21 @@ Returns the full list of `(append prompt-ids generated-ids)`."
                (when (procedure? on-tok) (on-tok tok))
                (if (>= (+ step 1) max-nt)
                    (append p-list (reverse gen))
-                   (let* ((in-t  ((tensor (list tok) 'dtype 'int64 'device device) 'reshape '(1 1)))
-                          (lg    (self 'forward-cached in-t kvc pos))
-                          (l1    ((lg 'select 0 0) 'select 0 0))
-                          (nxt   (%llm-sample-next-token l1 temp topk topp rpen all)))
+                   (let* ((in-t ((tensor (list tok) 'dtype 'int64 'device device) 'reshape '(1 1)))
+                          (lg   (self 'forward-cached in-t kvc pos))
+                          (l1   ((lg 'select 0 0) 'select 0 0))
+                          (nxt  (%llm-sample-next-token l1 temp topk topp rpen all)))
                      (lp (+ step 1) (+ pos 1) nxt))))))))))
 
   (method (chat tokenizer messages . opts)
-    "High-level chat helper: formats `messages` (list of `(role . content)` pairs),
-encodes with `tokenizer`, runs KV-cached generation, and returns the decoded assistant reply string.
-Pass `'stream? #t` to print tokens live as they are generated, `'template 'chatml/'llama3/'mistral`,
-plus any `generate` options (`'max-new-tokens`, `'temperature`, `'top-k`, `'top-p`, `'thinking?`)."
     (let* ((cfg     (%nn-parse-opts opts '((template . #f) (thinking? . #t) (stream? . #f)
                                            (max-new-tokens . 128) (temperature . 0.7)
                                            (top-k . 40) (top-p . 0.9) (repetition-penalty . 1.0))))
            (tmpl    (or (dict-ref cfg 'template #f)
                         (cond ((string=? arch "llama") 'llama3)
-                              ((or (string=? arch "mistral") (string=? arch "mistral3")) 'mistral)
+                              ((or (string=? arch "mistral") (string=? arch "mistral3") (string=? arch "ministral3")) 'mistral)
+                              (gemma-style? 'gemma)
+                              ((or (string=? arch "phi3") (string=? arch "phi")) 'phi)
                               (else 'chatml))))
            (prompt  (llm-format-chat messages 'template tmpl 'thinking? (dict-ref cfg 'thinking? #t)))
            (p-ids   (tokenizer 'encode prompt))
@@ -555,17 +673,233 @@ plus any `generate` options (`'max-new-tokens`, `'temperature`, `'top-k`, `'top-
                           'repetition-penalty (dict-ref cfg 'repetition-penalty 1.0)
                           'eos-ids        eoses
                           'on-token       (if stream?
-                                              (lambda (tid)
-                                                (display (tokenizer 'decode (list tid) #f)))
+                                              (lambda (tid) (display (tokenizer 'decode (list tid) #f)))
                                               #f))))
       (when stream? (newline))
-      ;; Slice out only the newly generated portion
       (let lp ((xs out-ids) (skip n-p))
         (if (or (<= skip 0) (null? xs))
             (tokenizer 'decode xs #t)
             (lp (cdr xs) (- skip 1))))))
 
   (method (summary)
-    (format "CausalLM(arch=~a, layers=~a, hidden=~a, heads=~a/~a, head_dim=~a, vocab=~a, tie=~a, qk_norm=~a, dtype=~a, device=~a, params=~a)"
-            arch num-layers hidden-size num-heads num-kv-heads head-dim vocab-size
-            tie-embeddings? qk-norm? dtype device (self 'num-parameters))))
+    (format "CausalLM(arch=~a, layers=~a, hidden=~a, heads=~a/~a, experts=~a, mla=~a, vocab=~a, dtype=~a, device=~a, params=~a)"
+            arch num-layers hidden-size num-heads num-kv-heads num-experts is-mla?
+            vocab-size dtype device (self 'num-parameters))))
+
+;; -------------------- 7. Mamba Selective State-Space Model (S6) --------------------
+
+(define-class MambaBlock (Module)
+  "Mamba Selective State-Space Block (Gu & Dao, 2023):
+  in_proj -> (x, z) -> causal DWConv1d -> SiLU -> x_proj -> (dt, B, C) -> dt_proj
+  -> selective scan h_t = exp(dt*A)*h_{t-1} + dt*B*x_t; y_t = C*h_t + D*x_t
+  -> y * silu(z) -> out_proj.
+Supports both full-sequence autograd forward AND O(1) recurrent state caching `(conv-state . ssm-state)`!"
+  (fields d-model d-inner d-state d-conv dt-rank dtype
+          norm in-proj conv1d x-proj dt-proj out-proj a-log d-skip)
+  (constructor (dm . opts)
+    (let* ((cfg   (%nn-parse-opts opts '((expand . 2) (d-state . 16) (d-conv . 4) (dt-rank . #f)
+                                         (rms-eps . 1e-5) (device . cpu) (dtype . float32) (lazy? . #f))))
+           (di    (* dm (dict-ref cfg 'expand 2)))
+           (ds    (dict-ref cfg 'd-state 16))
+           (dc    (dict-ref cfg 'd-conv 4))
+           (dtr   (or (dict-ref cfg 'dt-rank #f) (max 1 (quotient (+ dm 15) 16))))
+           (eps   (dict-ref cfg 'rms-eps 1e-5))
+           (dev   (dict-ref cfg 'device 'cpu))
+           (dt    (dict-ref cfg 'dtype 'float32))
+           (lazy? (dict-ref cfg 'lazy? #f)))
+      (setq d-model dm
+            d-inner di
+            d-state ds
+            d-conv  dc
+            dt-rank dtr
+            device  dev
+            dtype   dt
+            norm    (LLMRMSNorm dm 'eps eps 'device dev 'dtype dt 'lazy? lazy?)
+            in-proj (LLMLinear dm (* 2 di) 'bias #f 'device dev 'dtype dt 'lazy? lazy?)
+            conv1d  (ZooConv1d di di dc 1 (- dc 1) 'groups di 'bias #t 'device dev 'dtype dt 'lazy? lazy?)
+            x-proj  (LLMLinear di (+ dtr (* 2 ds)) 'bias #f 'device dev 'dtype dt 'lazy? lazy?)
+            dt-proj (LLMLinear dtr di 'bias #t 'device dev 'dtype dt 'lazy? lazy?)
+            out-proj (LLMLinear di dm 'bias #f 'device dev 'dtype dt 'lazy? lazy?))
+      (unless lazy?
+        (self 'reset-ssm-params!))))
+  (method (reset-ssm-params!)
+    (let* ((ar (tensor-arange 1 (+ d-state 1) 'dtype 'float32 'device device))
+           (al ((log ar) 'reshape (list 1 d-state))))
+      (setq a-log  ((((al 'expand (list d-inner d-state)) 'contiguous) 'to dtype) 'requires-grad! #t)
+            d-skip (tensor-ones (list d-inner) 'dtype dtype 'device device 'requires-grad #t)))
+    self)
+  (method (set-a-log! t)  (setq a-log t) self)
+  (method (set-d-skip! t) (setq d-skip t) self)
+  (method (move-own-parameters! dev)
+    (when (tensor? a-log)  (setq a-log  (%nn-leaf-tensor a-log dev)))
+    (when (tensor? d-skip) (setq d-skip (%nn-leaf-tensor d-skip dev)))
+    self)
+  (method (own-parameters)
+    (let ((ps '()))
+      (when (tensor? a-log)  (set! ps (cons a-log ps)))
+      (when (tensor? d-skip) (set! ps (cons d-skip ps)))
+      (reverse ps)))
+  (method (submodules) (list norm in-proj conv1d x-proj dt-proj out-proj))
+  (method (forward x . rest)
+    ;; x: [B, T, D], optional ssm-cache: `(conv-state . h-state)` mutated in place
+    (let* ((cache  (if (pair? rest) (car rest) #f))
+           (B      (x 'size 0))
+           (T      (x 'size 1))
+           (xn     (norm x))
+           (xz     (in-proj xn))                            ; [B, T, 2*d_inner]
+           (x-in   (xz 'narrow -1 0 d-inner))               ; [B, T, d_inner]
+           (z      (xz 'narrow -1 d-inner d-inner))         ; [B, T, d_inner]
+           (x-ct   (x-in 'transpose 1 2))                   ; [B, d_inner, T]
+           ;; Causal Conv1d with optional streaming conv-state of shape [B, d_inner, d_conv - 1]
+           (x-conv
+             (if (and cache (car cache))
+                 (let* ((prev-c (car cache))
+                        (cat-c  (tensor-cat (list prev-c x-ct) 2)) ; [B, d_inner, dc-1+T]
+                        (new-cs (cat-c 'narrow 2 T (- d-conv 1)))
+                        ;; Use pad=0 conv directly on prepended window!
+                        (y-c    (nn-conv1d cat-c (field conv1d 'weight) (field conv1d 'bias) 1 0 1 d-inner)))
+                   (set-car! cache new-cs)
+                   (nn-silu (y-c 'transpose 1 2)))
+                 (let* ((y-raw (conv1d x-ct))               ; [B, d_inner, T + d_conv - 1]
+                        (y-c   (y-raw 'narrow 2 0 T)))
+                   (when cache
+                     (let* ((need (- d-conv 1))
+                            (cs   (if (>= T need)
+                                      (x-ct 'narrow 2 (- T need) need)
+                                      (tensor-cat (list (tensor-zeros (list B d-inner (- need T))
+                                                                      'dtype (x 'dtype) 'device (x 'device))
+                                                        x-ct)
+                                                  2))))
+                       (set-car! cache cs)))
+                   (nn-silu (y-c 'transpose 1 2)))))
+           ;; Project to input-dependent (dt, B, C)
+           (x-dbl  (x-proj x-conv))                         ; [B, T, dt_rank + 2*d_state]
+           (dt-r   (x-dbl 'narrow -1 0 dt-rank))
+           (B-t    (x-dbl 'narrow -1 dt-rank d-state))      ; [B, T, N]
+           (C-t    (x-dbl 'narrow -1 (+ dt-rank d-state) d-state)) ; [B, T, N]
+           (delta  (nn-softplus (dt-proj dt-r)))            ; [B, T, d_inner]
+           (A      (- (exp (a-log 'to 'float32))))          ; [d_inner, N]
+           (h      (if (and cache (cdr cache))
+                       (cdr cache)
+                       (tensor-zeros (list B d-inner d-state) 'dtype 'float32 'device (x 'device))))
+           (x32    (x-conv 'to 'float32))
+           (d32    (delta 'to 'float32))
+           (B32    (B-t 'to 'float32))
+           (C32    (C-t 'to 'float32))
+           (D32    (d-skip 'to 'float32))
+           (ys     '()))
+      ;; Selective scan recurrence over T steps
+      (let lp ((t 0) (st h))
+        (if (>= t T)
+            (begin
+              (when cache (set-cdr! cache st))
+              (let* ((y-seq  ((tensor-stack (reverse ys) 1) 'to (x 'dtype)))
+                     (gated  (* y-seq (nn-silu z))))
+                (+ x (out-proj gated))))
+            (let* ((xt   (x32 'select 1 t))                 ; [B, d_inner]
+                   (dt-t (d32 'select 1 t))                 ; [B, d_inner]
+                   (bt   (B32 'select 1 t))                 ; [B, N]
+                   (ct   (C32 'select 1 t))                 ; [B, N]
+                   (dA   (exp (* (dt-t 'unsqueeze -1) (A 'unsqueeze 0))))         ; [B, d_inner, N]
+                   (dBx  (* (* (dt-t 'unsqueeze -1) (bt 'unsqueeze 1)) (xt 'unsqueeze -1))) ; [B, d_inner, N]
+                   (nst  (+ (* dA st) dBx))                 ; [B, d_inner, N]
+                   (yt   (+ ((* nst (ct 'unsqueeze 1)) 'sum -1) (* xt D32))))     ; [B, d_inner]
+              (set! ys (cons yt ys))
+              (lp (+ t 1) nst)))))))
+
+(define-class MambaLM (Module)
+  "Full Mamba Selective State-Space Language Model (`state-spaces/mamba-*-hf`)
+with O(1)-memory recurrent decoding, autograd training, and `generate`/`chat` API."
+  (fields config vocab-size hidden-size num-layers d-state d-conv expand dtype
+          tie-embeddings? tok-emb layers ln-f lm-head)
+  (constructor (cfg-dict . opts)
+    (let* ((ocfg  (%nn-parse-opts opts '((device . cpu) (dtype . float32) (lazy? . #f))))
+           (dev   (dict-ref ocfg 'device 'cpu))
+           (dt    (dict-ref ocfg 'dtype 'float32))
+           (lazy? (dict-ref ocfg 'lazy? #f))
+           (vs    (dict-ref cfg-dict "vocab_size" 50280))
+           (hs    (dict-ref cfg-dict "hidden_size" 256))
+           (nl    (dict-ref cfg-dict "num_hidden_layers" 4))
+           (ds    (dict-ref cfg-dict "state_size" 16))
+           (dc    (dict-ref cfg-dict "conv_kernel" 4))
+           (ex    (dict-ref cfg-dict "expand" 2))
+           (dtr   (dict-ref cfg-dict "time_step_rank" #f))
+           (eps   (* 1.0 (dict-ref cfg-dict "layer_norm_epsilon" 1e-5)))
+           (tie?  (dict-ref cfg-dict "tie_word_embeddings" #t)))
+      (setq config          cfg-dict
+            vocab-size      vs
+            hidden-size     hs
+            num-layers      nl
+            d-state         ds
+            d-conv          dc
+            expand          ex
+            tie-embeddings? (not (not tie?))
+            device          dev
+            dtype           dt
+            tok-emb (LLMEmbedding vs hs 'device dev 'dtype dt 'lazy? lazy?)
+            layers  (let lp ((i 0) (acc '()))
+                      (if (>= i nl)
+                          (reverse acc)
+                          (lp (+ i 1)
+                              (cons (MambaBlock hs 'expand ex 'd-state ds 'd-conv dc 'dt-rank dtr
+                                                'rms-eps eps 'device dev 'dtype dt 'lazy? lazy?)
+                                    acc))))
+            ln-f    (LLMRMSNorm hs 'eps eps 'device dev 'dtype dt 'lazy? lazy?)
+            lm-head (if tie-embeddings?
+                        #f
+                        (LLMLinear hs vs 'bias #f 'device dev 'dtype dt 'lazy? lazy?)))))
+  (method (submodules)
+    (let ((base (cons tok-emb (append layers (list ln-f)))))
+      (if lm-head (append base (list lm-head)) base)))
+  (method (make-ssm-cache)
+    (let lp ((i 0) (acc '()))
+      (if (>= i num-layers) acc (lp (+ i 1) (cons (cons #f #f) acc)))))
+  (method (forward-cached input-ids ssm-caches)
+    (let ((h (tok-emb input-ids)))
+      (let lp ((ls layers) (cs (or ssm-caches '())))
+        (when (pair? ls)
+          (setq h ((car ls) h (if (pair? cs) (car cs) #f)))
+          (lp (cdr ls) (if (pair? cs) (cdr cs) '()))))
+      (setq h (ln-f h))
+      (if lm-head (lm-head h) (nn-linear h (field tok-emb 'weight)))))
+  (method (forward input-ids)
+    (self 'forward-cached input-ids #f))
+  (method (generate prompt-ids . opts)
+    (let* ((cfg    (%nn-parse-opts opts '((max-new-tokens . 64) (temperature . 0.7)
+                                          (top-k . 40) (top-p . 0.9) (repetition-penalty . 1.0)
+                                          (eos-ids . ()) (on-token . #f))))
+           (max-nt (dict-ref cfg 'max-new-tokens 64))
+           (temp   (* 1.0 (dict-ref cfg 'temperature 0.7)))
+           (topk   (dict-ref cfg 'top-k 40))
+           (topp   (* 1.0 (dict-ref cfg 'top-p 0.9)))
+           (rpen   (* 1.0 (dict-ref cfg 'repetition-penalty 1.0)))
+           (eoses  (dict-ref cfg 'eos-ids '()))
+           (on-tok (dict-ref cfg 'on-token #f))
+           (p-list (if (tensor? prompt-ids) ((prompt-ids 'flatten) '->list) prompt-ids))
+           (n-p    (length p-list))
+           (cache  (self 'make-ssm-cache)))
+      (no-grad
+        (let* ((p-t    ((tensor p-list 'dtype 'int64 'device device) 'reshape (list 1 n-p)))
+               (logits (self 'forward-cached p-t cache))
+               (last-l ((logits 'select 0 0) 'select 0 (- n-p 1)))
+               (next   (%llm-sample-next-token last-l temp topk topp rpen p-list))
+               (gen    '())
+               (all    p-list))
+          (let lp ((step 0) (tok next))
+            (cond
+              ((or (>= step max-nt) (member tok eoses))
+               (append p-list (reverse gen)))
+              (else
+               (set! gen (cons tok gen))
+               (set! all (cons tok all))
+               (when (procedure? on-tok) (on-tok tok))
+               (if (>= (+ step 1) max-nt)
+                   (append p-list (reverse gen))
+                   (let* ((in-t ((tensor (list tok) 'dtype 'int64 'device device) 'reshape '(1 1)))
+                          (lg   (self 'forward-cached in-t cache))
+                          (l1   ((lg 'select 0 0) 'select 0 0))
+                          (nxt  (%llm-sample-next-token l1 temp topk topp rpen all)))
+                     (lp (+ step 1) nxt))))))))))
+  (method (summary)
+    (format "MambaLM(layers=~a, hidden=~a, d_state=~a, d_conv=~a, vocab=~a, dtype=~a, device=~a, params=~a)"
+            num-layers hidden-size d-state d-conv vocab-size dtype device (self 'num-parameters))))

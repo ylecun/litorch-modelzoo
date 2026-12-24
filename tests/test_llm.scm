@@ -251,6 +251,106 @@
 (define reply (lm-llama 'chat tok '((user . "hello world!")) 'max-new-tokens 4 'temperature 0.0))
 (chk "CausalLM.chat returns decoded string" (string? reply))
 
+;; 10. Gemma 2/3 (GeGLU, 1+w RMSNorm, softcap, alternating SWA + local/global RoPE)
+(define gemma3-cfg
+  (llm-json-parse-string
+    "{\"model_type\":\"gemma3_text\",\"vocab_size\":32,\"hidden_size\":16,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":4,\"intermediate_size\":32,\"rms_norm_eps\":1e-6,\"rope_theta\":1000000.0,\"rope_local_base_freq\":10000.0,\"sliding_window\":4,\"attn_logit_softcapping\":50.0,\"final_logit_softcapping\":30.0,\"tie_word_embeddings\":true}"))
+(define m-gemma (CausalLM gemma3-cfg 'device 'cpu 'dtype 'float32))
+(chk "Gemma 3 style enabled + embed-scale=sqrt(16)"
+     (and (field m-gemma 'gemma-style?) (< (abs (- (field m-gemma 'embed-scale) 4.0)) 1e-5)))
+(define g-ids (tensor '((1 2 3 4 5)) 'dtype 'int64))
+(define g-out (no-grad (m-gemma g-ids)))
+(chk "Gemma 3 logits shape [1, 5, 32] & softcapped < 30"
+     (and (equal? (g-out 'shape) '(1 5 32)) (< (((tensor-abs g-out) 'max) 'item) 30.001)))
+(define gemma-dir (string-append tmp-dir "/gemma3_ckpt"))
+(llm-save-checkpoint m-gemma gemma-dir 'num-shards 1)
+(define g-rel (dict-ref (llm-load-local gemma-dir 'device 'cpu 'dtype 'float32 'verbose? #f) 'model))
+(chk "Gemma 3 checkpoint save/reload bit-exact"
+     (< (((tensor-abs (- (no-grad (g-rel g-ids)) g-out)) 'max) 'item) 1e-5))
+(chk "Gemma & Phi chat templates format cleanly"
+     (and (string? (llm-format-chat '((user . "hi")) 'template 'gemma))
+          (string? (llm-format-chat '((user . "hi")) 'template 'phi))))
+
+;; 11. Phi-3 fused qkv_proj + gate_up_proj loader
+(define phi-dir (string-append tmp-dir "/phi3_fused"))
+(mkdir-p phi-dir)
+(write-file (string-append phi-dir "/config.json")
+  "{\"model_type\":\"phi3\",\"vocab_size\":32,\"hidden_size\":16,\"num_hidden_layers\":1,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":4,\"intermediate_size\":24,\"rms_norm_eps\":1e-5,\"rope_theta\":10000.0,\"tie_word_embeddings\":false}")
+(let ((sd (make-dict)))
+  (dict-set! sd "model.embed_tokens.weight"                 (tensor-randn '(32 16)))
+  (dict-set! sd "model.layers.0.input_layernorm.weight"     (tensor-ones '(16)))
+  (dict-set! sd "model.layers.0.self_attn.qkv_proj.weight"  (tensor-randn '(32 16)))
+  (dict-set! sd "model.layers.0.self_attn.o_proj.weight"    (tensor-randn '(16 16)))
+  (dict-set! sd "model.layers.0.post_attention_layernorm.weight" (tensor-ones '(16)))
+  (dict-set! sd "model.layers.0.mlp.gate_up_proj.weight"    (tensor-randn '(48 16)))
+  (dict-set! sd "model.layers.0.mlp.down_proj.weight"       (tensor-randn '(16 24)))
+  (dict-set! sd "model.norm.weight"                         (tensor-ones '(16)))
+  (dict-set! sd "lm_head.weight"                            (tensor-randn '(32 16)))
+  (llm-safetensors-save (string-append phi-dir "/model.safetensors") sd))
+(define m-phi (dict-ref (llm-load-local phi-dir 'device 'cpu 'dtype 'float32 'verbose? #f) 'model))
+(chk "Phi-3 fused QKV/GateUp loads & runs forward"
+     (equal? ((no-grad (m-phi g-ids)) 'shape) '(1 5 32)))
+
+;; 12. Sparse MoE (Qwen3-MoE / DeepSeek shared+routed) + MLA + Aux Loss + Sharded Reload
+(define ds-cfg
+  (llm-json-parse-string
+    "{\"model_type\":\"deepseek_v3\",\"vocab_size\":32,\"hidden_size\":24,\"num_hidden_layers\":2,\"num_attention_heads\":4,\"kv_lora_rank\":8,\"q_lora_rank\":12,\"qk_nope_head_dim\":4,\"qk_rope_head_dim\":4,\"v_head_dim\":6,\"intermediate_size\":32,\"moe_intermediate_size\":24,\"num_experts\":4,\"num_experts_per_tok\":2,\"n_shared_experts\":1,\"first_k_dense_replace\":1,\"rms_norm_eps\":1e-6,\"rope_theta\":10000.0,\"tie_word_embeddings\":true}"))
+(define m-ds (CausalLM ds-cfg 'device 'cpu 'dtype 'float32))
+(chk "DeepSeek-V3 MLA + MoE flags enabled"
+     (and (field m-ds 'is-mla?) (= (field m-ds 'num-experts) 4)))
+(define ds-full (no-grad (m-ds g-ids)))
+(chk "DeepSeek-V3 MLA+MoE logits shape [1, 5, 32]" (equal? (ds-full 'shape) '(1 5 32)))
+(chk "MoE auxiliary load-balancing loss is positive" (> ((m-ds 'aux-loss) 'item) 0.0))
+
+;; Verify MLA KV-cache exactness
+(define ds-kvc (m-ds 'make-kv-cache))
+(no-grad (m-ds 'forward-cached (g-ids 'narrow 1 0 3) ds-kvc 0))
+(no-grad (m-ds 'forward-cached (g-ids 'narrow 1 3 1) ds-kvc 3))
+(define ds-d4 (no-grad (m-ds 'forward-cached (g-ids 'narrow 1 4 1) ds-kvc 4)))
+(chk "DeepSeek MLA KV-cache decode matches full forward (< 1e-4)"
+     (< (((tensor-abs (- ds-d4 (ds-full 'narrow 1 4 1))) 'max) 'item) 1e-4))
+
+;; Save & reload MLA + MoE sharded checkpoint
+(define ds-dir (string-append tmp-dir "/deepseek_mla_moe"))
+(llm-save-checkpoint m-ds ds-dir 'num-shards 2)
+(define m-ds2 (dict-ref (llm-load-local ds-dir 'device 'cpu 'dtype 'float32 'verbose? #f) 'model))
+(chk "DeepSeek MLA+MoE sharded reload bit-exact (< 1e-5)"
+     (< (((tensor-abs (- (no-grad (m-ds2 g-ids)) ds-full)) 'max) 'item) 1e-5))
+
+;; 13. Mamba Selective State-Space Model (S6): parallel vs O(1) recurrent cache + autograd + reload
+(define mamba-cfg
+  (llm-json-parse-string
+    "{\"model_type\":\"mamba\",\"vocab_size\":32,\"hidden_size\":16,\"num_hidden_layers\":2,\"state_size\":8,\"conv_kernel\":4,\"expand\":2,\"tie_word_embeddings\":true}"))
+(define m-mamba (MambaLM mamba-cfg 'device 'cpu 'dtype 'float32))
+(define m-full  (no-grad (m-mamba g-ids)))
+(chk "MambaLM forward logits shape [1, 5, 32]" (equal? (m-full 'shape) '(1 5 32)))
+
+;; Prefill 3 tokens, step tokens 3 and 4 with O(1) recurrent SSM cache
+(define m-cache (m-mamba 'make-ssm-cache))
+(no-grad (m-mamba 'forward-cached (g-ids 'narrow 1 0 3) m-cache))
+(no-grad (m-mamba 'forward-cached (g-ids 'narrow 1 3 1) m-cache))
+(define m-s4 (no-grad (m-mamba 'forward-cached (g-ids 'narrow 1 4 1) m-cache)))
+(chk "Mamba S6 O(1) recurrent cache matches parallel scan (< 1e-4)"
+     (< (((tensor-abs (- m-s4 (m-full 'narrow 1 4 1))) 'max) 'item) 1e-4))
+
+;; Mamba autograd backward pass
+(let* ((ml (m-mamba g-ids))
+       (tg (tensor '((2 3 4 5 1)) 'dtype 'int64))
+       (ls (nn-cross-entropy (ml 'reshape '(5 32)) (tg 'reshape '(5)))))
+  (ls 'backward!)
+  (chk "MambaLM autograd produces gradients on A_log"
+       (let ((al (field (car (field m-mamba 'layers)) 'a-log)))
+         (and (al 'grad) (> (((tensor-abs (al 'grad)) 'sum) 'item) 0.0)))))
+
+;; Mamba save & reload + generate
+(define mamba-dir (string-append tmp-dir "/mamba_ckpt"))
+(llm-save-checkpoint m-mamba mamba-dir 'num-shards 1)
+(define m-mamba2 (dict-ref (llm-load-local mamba-dir 'device 'cpu 'dtype 'float32 'verbose? #f) 'model))
+(chk "MambaLM checkpoint save/reload bit-exact (< 1e-5)"
+     (< (((tensor-abs (- (no-grad (m-mamba2 g-ids)) m-full)) 'max) 'item) 1e-5))
+(chk "MambaLM generate produces prompt + 4 tokens"
+     (= (length (m-mamba2 'generate '(1 2 3) 'max-new-tokens 4 'temperature 0.0)) 7))
+
 ;; Cleanup
 (shell-exec (format "rm -rf '~a'" tmp-dir))
 

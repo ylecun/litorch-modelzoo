@@ -1,0 +1,6 @@
+((name . "vision")
+ (version . "1.0.0")
+ (description . "Pretrained vision foundation models for LiTorch: DINOv2 & DINOv3 (registers + 2D RoPE), CLIP & SigLIP/SigLIP-2 (MAP pooling), SAM / SAM-2 promptable segmentation, Depth Anything V2 (DPT), and V-JEPA 2 (3D tubelet + 3D RoPE)")
+ (author . "LiTorch")
+ (entry . "init.scm")
+ (dependencies . ("nnlib" "modelzoo")))

@@ -1,0 +1,6 @@
+((name . "detection")
+ (version . "1.0.0")
+ (description . "Object Detection & Instance/Panoptic Segmentation models for LiTorch: DETR (2D-Sine Transformer + GIoU), YOLOv8/YOLO11 (C2f + SPPF + PANet + DFL + NMS), and Mask2Former (FPN Pixel Decoder + Masked-Attention Transformer)")
+ (author . "LiTorch")
+ (entry . "init.scm")
+ (dependencies . ("nnlib" "modelzoo")))

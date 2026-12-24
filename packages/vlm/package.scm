@@ -1,0 +1,6 @@
+((name . "vlm")
+ (version . "1.0.0")
+ (description . "Multimodal Vision-Language Models for LiTorch: LLaVA, Qwen2/2.5-VL (2D-RoPE ViT + 2x2 patch merger), PaliGemma (SigLIP + Gemma), and InternVL (pixel-unshuffle + MLP projector) with KV-cached image-to-text generation")
+ (author . "LiTorch")
+ (entry . "init.scm")
+ (dependencies . ("nnlib" "modelzoo" "llm" "vision")))

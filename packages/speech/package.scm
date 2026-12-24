@@ -1,0 +1,6 @@
+((name . "speech")
+ (version . "1.0.0")
+ (description . "Pretrained audio & speech foundation models for LiTorch: Whisper encoder-decoder ASR (with KV-cache), Wav2Vec 2.0 / HuBERT speech encoders + CTC, and EnCodec / DAC SEANet + Residual Vector Quantizer neural audio codecs")
+ (author . "LiTorch")
+ (entry . "init.scm")
+ (dependencies . ("nnlib" "modelzoo")))

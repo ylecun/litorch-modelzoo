@@ -1,6 +1,6 @@
 # Native Hugging Face Open-Weights LLM Runtime (`packages/llm`)
 
-`packages/llm` runs modern open-weights LLMs — **Qwen3**, **Qwen2/2.5**, **Llama 3 / 3.1 / 3.2**, **Mistral**, **Ministral 3 (text backbone)**, and **SmolLM2** — **natively inside LiTorch** by reconstructing the exact Transformer architecture as `lib/nnlib` `Module`s and streaming Hugging Face `.safetensors` weights straight onto CPU, Intel Arc `xpu`, NVIDIA `cuda`, or Apple Silicon `mps`.
+`packages/llm` runs modern open-weights LLMs, Sparse MoE models, and State-Space Models — **Qwen3 / Qwen3-MoE**, **Qwen2/2.5**, **Llama 3 / 3.1 / 3.2**, **Mistral / Ministral 3**, **SmolLM2**, **Gemma 2 / 3**, **Phi-3 / 4**, **DeepSeek-V2/V3 (MLA + MoE)**, **GPT-OSS**, and **Mamba S6** — **natively inside LiTorch** by reconstructing the exact architecture as `lib/nnlib` `Module`s and streaming Hugging Face `.safetensors` weights straight onto CPU, Intel Arc `xpu`, NVIDIA `cuda`, or Apple Silicon `mps`.
 
 ```scheme
 (import "llm")
@@ -43,10 +43,14 @@
 ```
 
 Built-in short aliases (`*llm-recommended-models*`) also work with `llm-load`:
-- `"qwen3-0.6b"`, `"qwen3-1.7b"`, `"qwen3-4b"`, `"qwen3-8b"`, `"qwen3-14b"`
+- `"qwen3-0.6b"`, `"qwen3-1.7b"`, `"qwen3-4b"`, `"qwen3-8b"`, `"qwen3-14b"`, `"qwen3-30b-a3b"`
 - `"llama-3.2-1b"`, `"llama-3.2-3b"`
 - `"ministral-3-3b"`, `"ministral-3-8b"`, `"ministral-3-14b"`
 - `"smollm2-135m"`, `"smollm2-360m"`
+- `"gemma-2-2b"`, `"gemma-3-1b"`, `"gemma-3-4b"`
+- `"phi-3.5-mini"`, `"phi-4"`
+- `"deepseek-v3-lite"`, `"gpt-oss-20b"`
+- `"mamba-130m"`, `"mamba-370m"`
 
 ### 2. Load from Any Local Hugging Face Directory
 
@@ -84,10 +88,13 @@ Every layer is a standard `lib/nnlib` `Module` supporting both **inference (zero
 | `LLMRMSNorm` | Hugging Face–exact RMSNorm (computes variance in `float32`, casts back to input dtype for BF16/FP16 stability) |
 | `LLMLinear` / `LLMEmbedding` | Parametric layers with `'lazy? #t` (avoids allocating dummy FP32 weights before loading BF16 checkpoints) |
 | `RoPECache` | Precomputed Rotary Position Embeddings supporting standard RoPE, Llama 3 smooth frequency scaling (`rope_type="llama3"`), and linear scaling |
-| `GQAAttention` | Grouped-Query Attention (`nn-scaled-dot-product-attention`), optional per-head QK-RMSNorm (Qwen3), optional QKV bias (Qwen2), optional sliding window (Mistral), and incremental per-layer KV-cache |
-| `LLMSwiGLU` | Gated MLP: `down(silu(gate(x)) * up(x))` |
-| `LLMDecoderBlock` | Pre-RMSNorm Transformer block (`ln1 -> attn -> + -> ln2 -> mlp -> +`) |
-| `CausalLM` | Complete autoregressive decoder with `forward`, `forward-cached`, `make-kv-cache`, `generate`, and `chat` |
+| `GQAAttention` | Grouped-Query Attention (`nn-scaled-dot-product-attention`), optional per-head QK-RMSNorm (Qwen3 / Gemma 3), optional QKV bias (Qwen2), optional sliding window (Mistral / Gemma 2/3), optional logit softcapping (Gemma 2), and incremental per-layer KV-cache |
+| `MLAAttention` | DeepSeek-V2 / V3 Multi-Head Latent Attention (low-rank KV/Q compression + decoupled RoPE + KV-cache) |
+| `LLMSwiGLU` | Gated MLP: `down(silu(gate(x)) * up(x))` (SwiGLU) or `down(gelu(gate(x)) * up(x))` (GeGLU for Gemma 2/3) |
+| `SparseMoEMLP` | Top-k Sparse Mixture-of-Experts FFN (Qwen3-MoE, Mixtral, DeepSeek-V3, GPT-OSS) with optional shared experts and auxiliary load-balancing loss |
+| `LLMDecoderBlock` | Unified Transformer block supporting dense GQA, DeepSeek MLA, Sparse MoE, and Gemma 2/3 pre+post norms |
+| `CausalLM` | Complete autoregressive decoder with `forward`, `forward-embeds`, `forward-cached`, `make-kv-cache`, `aux-loss`, `generate`, and `chat` |
+| `MambaBlock` / `MambaLM` | Selective State-Space Model (S6) with causal depthwise Conv1d, input-dependent selective scan, O(1)-memory recurrent cache, and HF checkpoint save/load |
 
 ---
 
