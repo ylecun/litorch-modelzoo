@@ -62,15 +62,16 @@
     (tensor-matmul probs v)))
 
 (define-class GQAAttention (Module)
-  "Grouped-Query Self-Attention with RoPE, optional QK-RMSNorm (Qwen3 / Gemma 3),
-optional QKV bias (Qwen2), optional sliding window (Mistral / Gemma 2/3),
-optional Gemma logit softcapping, and incremental KV-cache."
-  (fields hidden-size n-heads n-kv-heads head-dim qkv-bias? qk-norm? sliding-window
-          attn-softcap attn-scale
-          q-proj k-proj v-proj o-proj q-norm k-norm)
+  "Grouped-Query Self-Attention with optional RoPE (or NoPE for Muse Glimmer / Nemotron-H),
+optional QK-RMSNorm (Qwen3 / Gemma 3), optional QKV bias (Qwen2), optional output gate
+(`gate_proj` for Muse Glimmer), optional sliding window, optional logit softcapping, and KV-cache."
+  (fields hidden-size n-heads n-kv-heads head-dim qkv-bias? qk-norm? use-rope? attn-gate?
+          sliding-window attn-softcap attn-scale
+          q-proj k-proj v-proj o-proj gate-proj q-norm k-norm)
   (constructor (hsize nh nkv hdim . opts)
     (assert (= (modulo nh nkv) 0) "GQAAttention: num-heads must be divisible by num-kv-heads")
-    (let* ((cfg    (%nn-parse-opts opts '((qkv-bias? . #f) (qk-norm? . #f) (rms-eps . 1e-6)
+    (let* ((cfg    (%nn-parse-opts opts '((qkv-bias? . #f) (qk-norm? . #f) (use-rope? . #t)
+                                          (attn-gate? . #f) (rms-eps . 1e-6)
                                           (gemma-norm? . #f) (sliding-window . #f)
                                           (attn-softcap . #f) (attn-scale . #f)
                                           (device . cpu) (dtype . float32) (lazy? . #f))))
@@ -79,6 +80,8 @@ optional Gemma logit softcapping, and incremental KV-cache."
            (lazy?  (dict-ref cfg 'lazy? #f))
            (qbias  (dict-ref cfg 'qkv-bias? #f))
            (qkn    (dict-ref cfg 'qk-norm? #f))
+           (urope? (dict-ref cfg 'use-rope? #t))
+           (agate? (dict-ref cfg 'attn-gate? #f))
            (eps    (dict-ref cfg 'rms-eps 1e-6))
            (gnorm? (dict-ref cfg 'gemma-norm? #f))
            (sw     (dict-ref cfg 'sliding-window #f))
@@ -90,19 +93,24 @@ optional Gemma logit softcapping, and incremental KV-cache."
             head-dim       hdim
             qkv-bias?      qbias
             qk-norm?       qkn
+            use-rope?      urope?
+            attn-gate?     agate?
             sliding-window sw
             attn-softcap   scap
             attn-scale     (* 1.0 asc)
             device         dev
-            q-proj (LLMLinear hsize (* nh hdim)  'bias qbias 'device dev 'dtype dt 'lazy? lazy?)
-            k-proj (LLMLinear hsize (* nkv hdim) 'bias qbias 'device dev 'dtype dt 'lazy? lazy?)
-            v-proj (LLMLinear hsize (* nkv hdim) 'bias qbias 'device dev 'dtype dt 'lazy? lazy?)
-            o-proj (LLMLinear (* nh hdim) hsize  'bias #f    'device dev 'dtype dt 'lazy? lazy?)
-            q-norm (if qkn (LLMRMSNorm hdim 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?) #f)
-            k-norm (if qkn (LLMRMSNorm hdim 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?) #f))))
+            q-proj    (LLMLinear hsize (* nh hdim)  'bias qbias 'device dev 'dtype dt 'lazy? lazy?)
+            k-proj    (LLMLinear hsize (* nkv hdim) 'bias qbias 'device dev 'dtype dt 'lazy? lazy?)
+            v-proj    (LLMLinear hsize (* nkv hdim) 'bias qbias 'device dev 'dtype dt 'lazy? lazy?)
+            o-proj    (LLMLinear (* nh hdim) hsize  'bias #f    'device dev 'dtype dt 'lazy? lazy?)
+            gate-proj (if agate? (LLMLinear hsize (* nh hdim) 'bias #f 'device dev 'dtype dt 'lazy? lazy?) #f)
+            q-norm    (if qkn (LLMRMSNorm hdim 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?) #f)
+            k-norm    (if qkn (LLMRMSNorm hdim 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?) #f))))
   (method (submodules)
     (let ((base (list q-proj k-proj v-proj o-proj)))
-      (if qk-norm? (append base (list q-norm k-norm)) base)))
+      (when gate-proj (set! base (append base (list gate-proj))))
+      (when qk-norm?  (set! base (append base (list q-norm k-norm))))
+      base))
   (method (forward x cos-t sin-t . rest)
     (let* ((kv-cache  (if (>= (length rest) 1) (car rest) #f))
            (start-pos (if (>= (length rest) 2) (cadr rest) 0))
@@ -113,8 +121,10 @@ optional Gemma logit softcapping, and incremental KV-cache."
            (v     (((v-proj x) 'reshape (list B T n-kv-heads head-dim)) 'transpose 1 2))
            (q-n   (if q-norm (q-norm q-raw) q-raw))
            (k-n   (if k-norm (k-norm k-raw) k-raw))
-           (q     (%llm-apply-rope (q-n 'transpose 1 2) cos-t sin-t))
-           (k     (%llm-apply-rope (k-n 'transpose 1 2) cos-t sin-t)))
+           (q-t   (q-n 'transpose 1 2))
+           (k-t   (k-n 'transpose 1 2))
+           (q     (if (and use-rope? cos-t sin-t) (%llm-apply-rope q-t cos-t sin-t) q-t))
+           (k     (if (and use-rope? cos-t sin-t) (%llm-apply-rope k-t cos-t sin-t) k-t)))
       (when kv-cache
         (let ((prev-k (car kv-cache))
               (prev-v (cdr kv-cache)))
@@ -137,8 +147,9 @@ optional Gemma logit softcapping, and incremental KV-cache."
                   (else
                    (let ((mask (%llm-make-causal-mask T S start-pos sliding-window (q 'device) (q 'dtype))))
                      (nn-scaled-dot-product-attention q k-full v-full mask #f)))))
-             (merged (((y 'transpose 1 2) 'contiguous) 'reshape (list B T (* n-heads head-dim)))))
-        (o-proj merged)))))
+             (merged (((y 'transpose 1 2) 'contiguous) 'reshape (list B T (* n-heads head-dim))))
+             (gated  (if gate-proj (* merged (nn-sigmoid (gate-proj x))) merged)))
+        (o-proj gated)))))
 
 ;; -------------------- 2. DeepSeek Multi-Head Latent Attention (MLA) --------------------
 
@@ -321,7 +332,9 @@ auxiliary load-balancing loss in field `last-aux-loss`."
 - DeepSeek Multi-Head Latent Attention (`MLAAttention`)"
   (fields ln1 attn post-attn-ln ln2 mlp post-ffn-ln gemma-post-norm? is-moe? is-mla? use-local-rope?)
   (constructor (hsize nh nkv hdim inter . opts)
-    (let* ((cfg    (%nn-parse-opts opts '((rms-eps . 1e-6) (qkv-bias? . #f) (qk-norm? . #f)
+    (let* ((cfg    (%nn-parse-opts opts '((rms-eps . 1e-6) (post-norm-eps . #f)
+                                          (qkv-bias? . #f) (qk-norm? . #f)
+                                          (use-rope? . #t) (attn-gate? . #f)
                                           (sliding-window . #f) (gemma-norm? . #f) (gemma-post-norm? . #f)
                                           (attn-softcap . #f) (attn-scale . #f) (mlp-act . silu)
                                           (use-local-rope? . #f)
@@ -334,6 +347,7 @@ auxiliary load-balancing loss in field `last-aux-loss`."
            (dt     (dict-ref cfg 'dtype 'float32))
            (lazy?  (dict-ref cfg 'lazy? #f))
            (eps    (dict-ref cfg 'rms-eps 1e-6))
+           (peps   (or (dict-ref cfg 'post-norm-eps #f) eps))
            (gnorm? (dict-ref cfg 'gemma-norm? #f))
            (gpost? (dict-ref cfg 'gemma-post-norm? #f))
            (n-exp  (dict-ref cfg 'num-experts 0))
@@ -353,8 +367,10 @@ auxiliary load-balancing loss in field `last-aux-loss`."
                                    'q-lora-rank (dict-ref cfg 'q-lora-rank #f)
                                    'rms-eps eps 'device dev 'dtype dt 'lazy? lazy?)
                      (GQAAttention hsize nh nkv hdim
-                                   'qkv-bias? (dict-ref cfg 'qkv-bias? #f)
-                                   'qk-norm?  (dict-ref cfg 'qk-norm? #f)
+                                   'qkv-bias?  (dict-ref cfg 'qkv-bias? #f)
+                                   'qk-norm?   (dict-ref cfg 'qk-norm? #f)
+                                   'use-rope?  (dict-ref cfg 'use-rope? #t)
+                                   'attn-gate? (dict-ref cfg 'attn-gate? #f)
                                    'gemma-norm? gnorm?
                                    'rms-eps   eps
                                    'sliding-window (dict-ref cfg 'sliding-window #f)
@@ -362,7 +378,7 @@ auxiliary load-balancing loss in field `last-aux-loss`."
                                    'attn-scale     (dict-ref cfg 'attn-scale #f)
                                    'device dev 'dtype dt 'lazy? lazy?))
             post-attn-ln (if gpost?
-                             (LLMRMSNorm hsize 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?)
+                             (LLMRMSNorm hsize 'eps peps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?)
                              #f)
             ln2  (LLMRMSNorm hsize 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?)
             mlp  (if (> n-exp 0)
@@ -374,7 +390,7 @@ auxiliary load-balancing loss in field `last-aux-loss`."
                                    'act act 'device dev 'dtype dt 'lazy? lazy?)
                      (LLMSwiGLU hsize inter 'act act 'device dev 'dtype dt 'lazy? lazy?))
             post-ffn-ln (if gpost?
-                            (LLMRMSNorm hsize 'eps eps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?)
+                            (LLMRMSNorm hsize 'eps peps 'add-unit-offset? gnorm? 'device dev 'dtype dt 'lazy? lazy?)
                             #f))))
   (method (submodules)
     (let ((xs (list ln1 attn ln2 mlp)))
@@ -442,7 +458,7 @@ Gemma 2/3, Phi-3/4, DeepSeek-V2/V3 (MLA + MoE), and GPT-OSS MoE."
   (fields config arch vocab-size hidden-size num-layers num-heads num-kv-heads
           head-dim intermediate-size rms-eps rope-theta max-seq-len
           tie-embeddings? qkv-bias? qk-norm? sliding-window dtype
-          gemma-style? embed-scale final-logit-softcap num-experts is-mla?
+          gemma-style? embed-scale output-multiplier final-logit-softcap num-experts is-mla?
           tok-emb layers ln-f lm-head rope rope-local)
   (constructor (cfg-dict . opts)
     (let* ((ocfg   (%nn-parse-opts opts '((device . cpu) (dtype . float32) (max-seq-len . #f) (lazy? . #f))))
@@ -454,6 +470,11 @@ Gemma 2/3, Phi-3/4, DeepSeek-V2/V3 (MLA + MoE), and GPT-OSS MoE."
                        (string=? mtype "gemma3") (string=? mtype "gemma3_text")))
            (gemma23? (or (string=? mtype "gemma2") (string=? mtype "gemma3") (string=? mtype "gemma3_text")))
            (gemma3? (or (string=? mtype "gemma3") (string=? mtype "gemma3_text")))
+           (muse?  (or (string=? mtype "muse_glimmer") (string=? mtype "muse_glimmer_text")))
+           (post-n? (or gemma23? muse? (dict-ref cfg-dict "post_norm" #f)))
+           (agate? (or muse? (dict-ref cfg-dict "attn_gate" #f)))
+           (ltypes (dict-ref cfg-dict "layer_types" #f))
+           (lrope  (dict-ref cfg-dict "layer_rope_theta" #f))
            (vs     (dict-ref cfg-dict "vocab_size" 32000))
            (hs     (dict-ref cfg-dict "hidden_size" 512))
            (nl     (dict-ref cfg-dict "num_hidden_layers" 4))
@@ -462,6 +483,7 @@ Gemma 2/3, Phi-3/4, DeepSeek-V2/V3 (MLA + MoE), and GPT-OSS MoE."
            (hdim   (dict-ref cfg-dict "head_dim" (quotient hs nh)))
            (inter  (dict-ref cfg-dict "intermediate_size" (* 4 hs)))
            (eps    (* 1.0 (dict-ref cfg-dict "rms_norm_eps" 1e-6)))
+           (peps   (let ((pe (dict-ref cfg-dict "post_norm_eps" #f))) (if pe (* 1.0 pe) eps)))
            (rscal  (or (dict-ref cfg-dict "rope_parameters" #f)
                        (dict-ref cfg-dict "rope_scaling" #f)))
            (rth    (* 1.0 (or (dict-ref cfg-dict "rope_theta" #f)
@@ -479,6 +501,7 @@ Gemma 2/3, Phi-3/4, DeepSeek-V2/V3 (MLA + MoE), and GPT-OSS MoE."
                        (min 8192 (dict-ref cfg-dict "max_position_embeddings" 4096))))
            (ascap  (dict-ref cfg-dict "attn_logit_softcapping" #f))
            (fscap  (dict-ref cfg-dict "final_logit_softcapping" #f))
+           (omult  (* 1.0 (dict-ref cfg-dict "output_multiplier" 1.0)))
            (q-ps   (dict-ref cfg-dict "query_pre_attn_scalar" #f))
            (ascale (if q-ps (/ 1.0 (sqrt (* 1.0 q-ps))) #f))
            (act    (if gemma? 'gelu 'silu))
@@ -518,6 +541,7 @@ Gemma 2/3, Phi-3/4, DeepSeek-V2/V3 (MLA + MoE), and GPT-OSS MoE."
             sliding-window      sw
             gemma-style?        gemma?
             embed-scale         escale
+            output-multiplier   omult
             final-logit-softcap fscap
             num-experts         n-exp
             is-mla?             (and kv-lr (> kv-lr 0))
@@ -527,19 +551,29 @@ Gemma 2/3, Phi-3/4, DeepSeek-V2/V3 (MLA + MoE), and GPT-OSS MoE."
             layers  (let lp ((i 0) (acc '()))
                       (if (>= i nl)
                           (reverse acc)
-                          (let* ((local-layer? (cond
+                          (let* ((lt-i         (and (pair? ltypes) (< i (length ltypes)) (list-ref ltypes i)))
+                                 (lr-i         (and (pair? lrope)  (< i (length lrope))  (list-ref lrope i)))
+                                 (local-layer? (cond
+                                                 ((string? lt-i) (string=? lt-i "sliding_attention"))
                                                  ((string=? mtype "gemma2") (= (modulo i 2) 0))
                                                  (gemma3? (not (= (modulo (+ i 1) 6) 0)))
                                                  (else #f)))
-                                 (layer-sw     (if gemma23? (if local-layer? sw #f) sw))
+                                 (layer-sw     (cond
+                                                 ((string? lt-i) (if local-layer? sw #f))
+                                                 (gemma23? (if local-layer? sw #f))
+                                                 (else sw)))
+                                 (layer-rope?  (if (number? lr-i) (> (* 1.0 lr-i) 0.0) #t))
                                  (layer-nexp   (if (and (> n-exp 0) (>= i dense-first)) n-exp 0)))
                             (lp (+ i 1)
                                 (cons (LLMDecoderBlock hs nh nkv hdim inter
                                                        'rms-eps eps
+                                                       'post-norm-eps peps
                                                        'qkv-bias? qkv-bias?
                                                        'qk-norm?  qk-norm?
+                                                       'use-rope? layer-rope?
+                                                       'attn-gate? agate?
                                                        'gemma-norm? gemma?
-                                                       'gemma-post-norm? gemma23?
+                                                       'gemma-post-norm? post-n?
                                                        'sliding-window layer-sw
                                                        'attn-softcap ascap
                                                        'attn-scale ascale
@@ -597,9 +631,10 @@ Used directly by VLMs (LLaVA, Qwen2.5-VL, PaliGemma, InternVL) to splice visual 
             (setq h (blk h (car cs) (cdr cs) kvc start-pos))
             (lp (cdr ls) (if (pair? cs-list) (cdr cs-list) '())))))
       (setq h (ln-f h))
-      (let ((logits (if lm-head
-                        (lm-head h)
-                        (nn-linear h (field tok-emb 'weight)))))
+      (let* ((logits0 (if lm-head
+                          (lm-head h)
+                          (nn-linear h (field tok-emb 'weight))))
+             (logits  (if (= output-multiplier 1.0) logits0 (* logits0 output-multiplier))))
         (if (and final-logit-softcap (> final-logit-softcap 0.0))
             (* (nn-tanh (/ logits final-logit-softcap)) final-logit-softcap)
             logits))))

@@ -333,3 +333,94 @@ otherwise prepends `vis-embeds` before `text-embeds`."
     (format "InternVLModel(vit=~a, ds=~ax, lm=~a, params=~a)"
             (field vision-tower 'hidden-size) downsample-ratio
             (field language-model 'hidden-size) (self 'num-parameters))))
+
+;; -------------------- 5. Meta Muse Glimmer (Perception ViT + Adapter + SWA/NoPE Decoder) --------------------
+
+(define-class MuseGlimmerVisionEncoder (Module)
+  "Meta Muse Glimmer Perception Vision Encoder (`model_type: \"muse_glimmer_vision\"`):
+Patch embedding + `ln_pre` + 2D-RoPE ViT layers + `ln_post` + 2x2 spatial patch merge
++ 2-layer GELU `vision_adapter` + `vision_projection` into `CausalLM` hidden space."
+  (fields patch-size merge-size hidden-size proj-hidden out-dim num-layers num-heads dtype
+          patch-embed ln-pre blocks ln-post adapter-fc1 adapter-fc2 vision-proj)
+  (constructor (vcfg-dict proj-hid out-d . opts)
+    (let* ((ocfg (%nn-parse-opts opts '((device . cpu) (dtype . float32) (lazy? . #f))))
+           (dev  (dict-ref ocfg 'device 'cpu))
+           (dt   (dict-ref ocfg 'dtype 'float32))
+           (lz   (dict-ref ocfg 'lazy? #f))
+           (psz  (dict-ref vcfg-dict "patch_size" 14))
+           (msz  (dict-ref vcfg-dict "merge_size" 2))
+           (hs   (dict-ref vcfg-dict "hidden_size" 1536))
+           (nl   (dict-ref vcfg-dict "num_hidden_layers" 4))
+           (nh   (dict-ref vcfg-dict "num_attention_heads" 16))
+           (hid  (dict-ref vcfg-dict "intermediate_size" (* 4 hs)))
+           (eps  (* 1.0 (dict-ref vcfg-dict "layer_norm_eps" 1e-5)))
+           (m-in (* hs msz msz)))
+      (setq patch-size  psz
+            merge-size  msz
+            hidden-size hs
+            proj-hidden proj-hid
+            out-dim     out-d
+            num-layers  nl
+            num-heads   nh
+            device      dev
+            dtype       dt
+            patch-embed (ZooConv2d 3 hs psz psz 0 'bias #f 'device dev 'dtype dt 'lazy? lz)
+            ln-pre      (ZooLayerNorm hs 'eps eps 'device dev 'dtype dt 'lazy? lz)
+            blocks      (let lp ((i 0) (acc '()))
+                          (if (>= i nl) (reverse acc)
+                              (lp (+ i 1) (cons (CLIPBlock hs nh hid 'causal? #f 'eps eps 'device dev 'dtype dt 'lazy? lz) acc))))
+            ln-post     (ZooLayerNorm hs 'eps eps 'device dev 'dtype dt 'lazy? lz)
+            adapter-fc1 (ZooLinear m-in proj-hid 'bias #f 'device dev 'dtype dt 'lazy? lz)
+            adapter-fc2 (ZooLinear proj-hid proj-hid 'bias #f 'device dev 'dtype dt 'lazy? lz)
+            vision-proj (ZooLinear proj-hid out-d 'bias #f 'device dev 'dtype dt 'lazy? lz))))
+  (method (submodules)
+    (append (list patch-embed ln-pre ln-post adapter-fc1 adapter-fc2 vision-proj) blocks))
+  (method (forward images)
+    (let* ((B   (images 'size 0))
+           (pe  (patch-embed images))                       ; [B, D, gh, gw]
+           (gh  (pe 'size 2))
+           (gw  (pe 'size 3))
+           (h   (ln-pre ((pe 'flatten 2) 'transpose 1 2))))
+      (for-each (lambda (b) (setq h (b h))) blocks)
+      (let* ((hn  (ln-post h))
+             (m   merge-size)
+             (ghm (quotient gh m))
+             (gwm (quotient gw m))
+             (g4  (hn 'reshape (list B ghm m gwm m hidden-size)))
+             (mrg (((g4 'permute '(0 1 3 2 4 5)) 'contiguous)
+                   'reshape (list B (* ghm gwm) (* m m hidden-size)))))
+        (vision-proj (adapter-fc2 (nn-gelu (adapter-fc1 mrg))))))))
+
+(define-class MuseGlimmerModel (Module)
+  "Meta Muse Glimmer (`meta-models/Muse-Glimmer-1.5-30B`, `model_type: \"muse_glimmer\"`)
+Multimodal VLM combining the Perception Vision Encoder + 2x2 Merge + GELU Vision Adapter
+with the hybrid Sliding-Window / Full-NoPE Output-Gated Attention `CausalLM` text backbone."
+  (fields config image-token-id vision-tower language-model)
+  (constructor (cfg-dict . opts)
+    (let* ((ocfg (%nn-parse-opts opts '((device . cpu) (dtype . float32) (lazy? . #f))))
+           (dev  (dict-ref ocfg 'device 'cpu))
+           (dt   (dict-ref ocfg 'dtype 'float32))
+           (lz   (dict-ref ocfg 'lazy? #f))
+           (vcfg (or (dict-ref cfg-dict "vision_config" #f) (make-dict)))
+           (tcfg (or (dict-ref cfg-dict "text_config" #f) (make-dict)))
+           (phid (dict-ref cfg-dict "projector_hidden_size" 4096))
+           (tdim (dict-ref tcfg "hidden_size" 6656)))
+      (unless (zoo-dict-has? tcfg "model_type") (dict-set! tcfg "model_type" "muse_glimmer_text"))
+      (setq config         cfg-dict
+            image-token-id (dict-ref cfg-dict "image_token_id" 200092)
+            device         dev
+            vision-tower   (MuseGlimmerVisionEncoder vcfg phid tdim 'device dev 'dtype dt 'lazy? lz)
+            language-model (CausalLM tcfg 'device dev 'dtype dt 'lazy? lz))))
+  (method (submodules) (list vision-tower language-model))
+  (method (encode-image images) (vision-tower images))
+  (method (forward images input-ids)
+    (let* ((vis   (vision-tower images))
+           (te    ((field language-model 'tok-emb) input-ids))
+           (fused (%vlm-splice-embeddings te vis input-ids image-token-id)))
+      (language-model 'forward-embeds fused #f 0)))
+  (method (generate images prompt-ids . opts)
+    (%vlm-generate-core language-model (vision-tower images) prompt-ids image-token-id opts))
+  (method (summary)
+    (format "MuseGlimmerModel(vis=~a, lm=~a, layers=~a, params=~a)"
+            (field vision-tower 'hidden-size) (field language-model 'hidden-size)
+            (field language-model 'num-layers) (self 'num-parameters))))

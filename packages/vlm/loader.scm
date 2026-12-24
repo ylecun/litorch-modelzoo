@@ -25,6 +25,8 @@ from local Hugging Face directory `dir`."
               (PaliGemmaModel cfg 'device dev 'dtype dt))
              ((or (string=? mtype "internvl_chat") (string=? mtype "internvl"))
               (InternVLModel cfg 'device dev 'dtype dt))
+             ((string=? mtype "muse_glimmer")
+              (MuseGlimmerModel cfg 'device dev 'dtype dt))
              (else
               (error (format "vlm-load-local: unsupported VLM model_type '~a'" mtype)))))
          (res (make-dict)))

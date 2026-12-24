@@ -351,6 +351,73 @@
 (chk "MambaLM generate produces prompt + 4 tokens"
      (= (length (m-mamba2 'generate '(1 2 3) 'max-new-tokens 4 'temperature 0.0)) 7))
 
+;; 14. Meta Muse Glimmer (3:1 SWA/NoPE, output-gated attn, 4-norm, output_multiplier, softcap)
+(define mg-cfg
+  (llm-json-parse-string
+    "{\"model_type\":\"muse_glimmer_text\",\"vocab_size\":32,\"hidden_size\":16,\"num_hidden_layers\":4,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":4,\"intermediate_size\":32,\"rms_norm_eps\":1e-5,\"post_norm_eps\":1e-8,\"sliding_window\":4,\"output_multiplier\":0.2,\"final_logit_softcapping\":20.0,\"layer_types\":[\"sliding_attention\",\"sliding_attention\",\"sliding_attention\",\"full_attention\"],\"layer_rope_theta\":[500000.0,500000.0,500000.0,0],\"rope_parameters\":{\"rope_theta\":500000.0},\"tie_word_embeddings\":false}"))
+(define m-mg (CausalLM mg-cfg 'device 'cpu 'dtype 'float32))
+(chk "Muse Glimmer layer 0 uses RoPE + SWA + gate_proj"
+     (let ((a0 (field (list-ref (field m-mg 'layers) 0) 'attn)))
+       (and (field a0 'use-rope?) (field a0 'attn-gate?) (= (field a0 'sliding-window) 4))))
+(chk "Muse Glimmer layer 3 uses NoPE + full attention"
+     (let ((a3 (field (list-ref (field m-mg 'layers) 3) 'attn)))
+       (and (not (field a3 'use-rope?)) (not (field a3 'sliding-window)))))
+(define mg-full (no-grad (m-mg g-ids)))
+(chk "Muse Glimmer logits shape [1, 5, 32] & softcapped < 20"
+     (and (equal? (mg-full 'shape) '(1 5 32)) (< (((tensor-abs mg-full) 'max) 'item) 20.001)))
+(define mg-kvc (m-mg 'make-kv-cache))
+(no-grad (m-mg 'forward-cached (g-ids 'narrow 1 0 3) mg-kvc 0))
+(no-grad (m-mg 'forward-cached (g-ids 'narrow 1 3 1) mg-kvc 3))
+(define mg-d4 (no-grad (m-mg 'forward-cached (g-ids 'narrow 1 4 1) mg-kvc 4)))
+(chk "Muse Glimmer SWA/NoPE KV-cache matches full forward (< 1e-4)"
+     (< (((tensor-abs (- mg-d4 (mg-full 'narrow 1 4 1))) 'max) 'item) 1e-4))
+(define mg-dir (string-append tmp-dir "/muse_glimmer_ckpt"))
+(llm-save-checkpoint m-mg mg-dir 'num-shards 2)
+(define m-mg2 (dict-ref (llm-load-local mg-dir 'device 'cpu 'dtype 'float32 'verbose? #f) 'model))
+(chk "Muse Glimmer sharded reload bit-exact (< 1e-5)"
+     (< (((tensor-abs (- (no-grad (m-mg2 g-ids)) mg-full)) 'max) 'item) 1e-5))
+
+;; 15. NVIDIA Nemotron-H (M-M*- dense Mamba-2 + Relu2-MLP + NoPE GQA) & Nemotron-3 (MEM*E MoE)
+(define nem-h-cfg
+  (llm-json-parse-string
+    "{\"model_type\":\"nemotron_h\",\"vocab_size\":32,\"hidden_size\":16,\"hybrid_override_pattern\":\"M-M*-\",\"mamba_num_heads\":4,\"mamba_head_dim\":4,\"n_groups\":2,\"ssm_state_size\":8,\"conv_kernel\":4,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"attention_head_dim\":4,\"intermediate_size\":32,\"rms_norm_eps\":1e-5}"))
+(define m-nemh (NemotronHModel nem-h-cfg 'device 'cpu 'dtype 'float32))
+(define nh-full (no-grad (m-nemh g-ids)))
+(chk "Nemotron-H logits shape [1, 5, 32] (NoPE)"
+     (and (equal? (nh-full 'shape) '(1 5 32)) (not (field m-nemh 'use-rope?))))
+(define nh-c (m-nemh 'make-cache))
+(no-grad (m-nemh 'forward-cached (g-ids 'narrow 1 0 3) nh-c 0))
+(no-grad (m-nemh 'forward-cached (g-ids 'narrow 1 3 1) nh-c 3))
+(define nh-d4 (no-grad (m-nemh 'forward-cached (g-ids 'narrow 1 4 1) nh-c 4)))
+(chk "Nemotron-H hybrid Mamba-2 SSM + GQA KV-cache matches parallel (< 1e-4)"
+     (< (((tensor-abs (- nh-d4 (nh-full 'narrow 1 4 1))) 'max) 'item) 1e-4))
+(define nh-dir (string-append tmp-dir "/nemotron_h_ckpt"))
+(llm-save-checkpoint m-nemh nh-dir 'num-shards 2)
+(define m-nemh2 (dict-ref (llm-load-local nh-dir 'device 'cpu 'dtype 'float32 'verbose? #f) 'model))
+(chk "Nemotron-H sharded reload bit-exact (< 1e-5)"
+     (< (((tensor-abs (- (no-grad (m-nemh2 g-ids)) nh-full)) 'max) 'item) 1e-5))
+
+(define nem3-cfg
+  (llm-json-parse-string
+    "{\"model_type\":\"nemotron_h\",\"vocab_size\":32,\"hidden_size\":16,\"hybrid_override_pattern\":\"MEM*E\",\"mamba_num_heads\":4,\"mamba_head_dim\":4,\"n_groups\":2,\"ssm_state_size\":8,\"conv_kernel\":4,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":4,\"intermediate_size\":32,\"moe_intermediate_size\":24,\"moe_shared_expert_intermediate_size\":24,\"n_routed_experts\":4,\"num_experts_per_tok\":2,\"routed_scaling_factor\":2.5,\"rope_theta\":10000.0}"))
+(define m-nem3 (NemotronHModel nem3-cfg 'device 'cpu 'dtype 'float32))
+(define n3-full (no-grad (m-nem3 g-ids)))
+(chk "Nemotron-3 Nano (MEM*E) forward shape [1, 5, 32] & positive aux-loss"
+     (and (equal? (n3-full 'shape) '(1 5 32)) (> ((m-nem3 'aux-loss) 'item) 0.0)))
+(define n3-c (m-nem3 'make-cache))
+(no-grad (m-nem3 'forward-cached (g-ids 'narrow 1 0 3) n3-c 0))
+(no-grad (m-nem3 'forward-cached (g-ids 'narrow 1 3 1) n3-c 3))
+(define n3-d4 (no-grad (m-nem3 'forward-cached (g-ids 'narrow 1 4 1) n3-c 4)))
+(chk "Nemotron-3 Nano hybrid SSM+MoE+RoPE-KV cache matches parallel (< 1e-4)"
+     (< (((tensor-abs (- n3-d4 (n3-full 'narrow 1 4 1))) 'max) 'item) 1e-4))
+(define n3-dir (string-append tmp-dir "/nemotron_3_ckpt"))
+(llm-save-checkpoint m-nem3 n3-dir 'num-shards 2)
+(define m-nem3-2 (dict-ref (llm-load-local n3-dir 'device 'cpu 'dtype 'float32 'verbose? #f) 'model))
+(chk "Nemotron-3 Nano sharded reload bit-exact (< 1e-5)"
+     (< (((tensor-abs (- (no-grad (m-nem3-2 g-ids)) n3-full)) 'max) 'item) 1e-5))
+(chk "Nemotron-3 generate produces prompt + 4 tokens"
+     (= (length (m-nem3-2 'generate '(1 2 3) 'max-new-tokens 4 'temperature 0.0)) 7))
+
 ;; Cleanup
 (shell-exec (format "rm -rf '~a'" tmp-dir))
 

@@ -41,6 +41,12 @@
     ("gpt-oss-20b"        llm "llm" "openai/gpt-oss-20b"                               moe         "OpenAI GPT-OSS 20B Sparse MoE")
     ("mamba-130m"         llm "llm" "state-spaces/mamba-130m-hf"                       mamba       "Mamba 130M Selective State-Space Model (S6)")
     ("mamba-370m"         llm "llm" "state-spaces/mamba-370m-hf"                       mamba       "Mamba 370M Selective State-Space Model (S6)")
+    ("muse-glimmer-1.5"   llm "llm" "meta-models/Muse-Glimmer-1.5-30B"                 muse_glimmer "Meta Muse Glimmer 1.5 30B text backbone (3:1 SWA/NoPE, gated attn, softcap)")
+    ("muse-glimmer-30b"   llm "llm" "meta-models/Muse-Glimmer-30B"                     muse_glimmer "Meta Muse Glimmer 30B text backbone (3:1 SWA/NoPE, gated attn, softcap)")
+    ("nemotron-h-4b"      llm "llm" "nvidia/Nemotron-H-4B-Instruct-128K"               nemotron_h  "NVIDIA Nemotron-H 4B hybrid Mamba-2 + Relu2-MLP + GQA Attention")
+    ("nemotron-h-8b"      llm "llm" "nvidia/Nemotron-H-8B-Base-8K"                     nemotron_h  "NVIDIA Nemotron-H 8B hybrid Mamba-2 + Relu2-MLP + GQA Attention")
+    ("nemotron-3-nano-30b" llm "llm" "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16"      nemotron_h  "NVIDIA Nemotron-3 Nano 30B-A3B hybrid Mamba-2 + Relu2 Sparse MoE + Attention")
+    ("llama-nemotron-8b"  llm "llm" "nvidia/Llama-3.1-Nemotron-Nano-8B-v1"             llama       "NVIDIA Llama-3.1-Nemotron Nano 8B reasoning LLM")
 
     ;; ---- Vision Foundation Models (`vision`) ----
     ("dinov2-small"       vision "vision" "facebook/dinov2-small"                      dinov2      "Meta DINOv2 ViT-S/14 self-supervised vision backbone")
@@ -63,6 +69,8 @@
     ("qwen2.5-vl-3b"      vlm "vlm" "Qwen/Qwen2.5-VL-3B-Instruct"                      qwen2-vl    "Qwen2.5-VL 3B (2D-RoPE ViT + patch merger + M-RoPE Qwen2.5)")
     ("paligemma-3b"       vlm "vlm" "google/paligemma-3b-pt-224"                       paligemma   "Google PaliGemma 3B (SigLIP + linear projector + Gemma)")
     ("internvl-2.5-2b"    vlm "vlm" "OpenGVLab/InternVL2_5-2B"                         internvl    "InternVL 2.5 2B (InternViT + 4x pixel-unshuffle + MLP + LLM)")
+    ("muse-glimmer-1.5-vl" vlm "vlm" "meta-models/Muse-Glimmer-1.5-30B"                muse_glimmer "Meta Muse Glimmer 1.5 30B Multimodal VLM (Perception ViT + Adapter + SWA/NoPE)")
+    ("muse-glimmer-30b-vl" vlm "vlm" "meta-models/Muse-Glimmer-30B"                    muse_glimmer "Meta Muse Glimmer 30B Multimodal VLM (Perception ViT + Adapter + SWA/NoPE)")
 
     ;; ---- Audio & Speech (`speech`) ----
     ("whisper-tiny"       speech "speech" "openai/whisper-tiny"                        whisper     "OpenAI Whisper Tiny (39M) encoder-decoder ASR")

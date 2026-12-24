@@ -1,6 +1,6 @@
 # Native Hugging Face Open-Weights LLM Runtime (`packages/llm`)
 
-`packages/llm` runs modern open-weights LLMs, Sparse MoE models, and State-Space Models — **Qwen3 / Qwen3-MoE**, **Qwen2/2.5**, **Llama 3 / 3.1 / 3.2**, **Mistral / Ministral 3**, **SmolLM2**, **Gemma 2 / 3**, **Phi-3 / 4**, **DeepSeek-V2/V3 (MLA + MoE)**, **GPT-OSS**, and **Mamba S6** — **natively inside LiTorch** by reconstructing the exact architecture as `lib/nnlib` `Module`s and streaming Hugging Face `.safetensors` weights straight onto CPU, Intel Arc `xpu`, NVIDIA `cuda`, or Apple Silicon `mps`.
+`packages/llm` runs modern open-weights LLMs, Sparse MoE models, and State-Space / Hybrid Models — **Qwen3 / Qwen3-MoE**, **Qwen2/2.5**, **Llama 3 / 3.1 / 3.2**, **Mistral / Ministral 3**, **SmolLM2**, **Gemma 2 / 3**, **Phi-3 / 4**, **DeepSeek-V2/V3 (MLA + MoE)**, **GPT-OSS**, **Meta Muse Glimmer** (3:1 SWA/NoPE + output-gated attention), **NVIDIA Nemotron-H & Nemotron-3** (hybrid Mamba-2 + Relu2-MLP/MoE + GQA), and **Mamba S6** — **natively inside LiTorch** by reconstructing the exact architecture as `lib/nnlib` `Module`s and streaming Hugging Face `.safetensors` weights straight onto CPU, Intel Arc `xpu`, NVIDIA `cuda`, or Apple Silicon `mps`.
 
 ```scheme
 (import "llm")
@@ -51,6 +51,8 @@ Built-in short aliases (`*llm-recommended-models*`) also work with `llm-load`:
 - `"phi-3.5-mini"`, `"phi-4"`
 - `"deepseek-v3-lite"`, `"gpt-oss-20b"`
 - `"mamba-130m"`, `"mamba-370m"`
+- `"muse-glimmer-1.5"`, `"muse-glimmer-30b"`
+- `"nemotron-h-4b"`, `"nemotron-h-8b"`, `"nemotron-3-nano-30b"`, `"llama-nemotron-8b"`
 
 ### 2. Load from Any Local Hugging Face Directory
 
@@ -95,6 +97,7 @@ Every layer is a standard `lib/nnlib` `Module` supporting both **inference (zero
 | `LLMDecoderBlock` | Unified Transformer block supporting dense GQA, DeepSeek MLA, Sparse MoE, and Gemma 2/3 pre+post norms |
 | `CausalLM` | Complete autoregressive decoder with `forward`, `forward-embeds`, `forward-cached`, `make-kv-cache`, `aux-loss`, `generate`, and `chat` |
 | `MambaBlock` / `MambaLM` | Selective State-Space Model (S6) with causal depthwise Conv1d, input-dependent selective scan, O(1)-memory recurrent cache, and HF checkpoint save/load |
+| `NemotronHModel` / `Mamba2Mixer` | NVIDIA Nemotron-H & Nemotron-3 hybrid stack (`hybrid_override_pattern`: `M`=Mamba-2 SSD, `*`=GQA, `-`=Relu2MLP, `E`=Relu2 Sparse MoE) with unified hybrid SSM+KV cache |
 
 ---
 

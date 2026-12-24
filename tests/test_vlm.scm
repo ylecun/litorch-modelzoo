@@ -60,5 +60,23 @@
 (chk "InternVL forward logits shape [1, 7, 40]"
      (equal? ((no-grad (ivl img (tensor '((1 2 3)) 'dtype 'int64))) 'shape) '(1 7 40)))
 
+;; 5. Meta Muse Glimmer Multimodal VLM (Perception ViT + 2x2 Merge + GELU Adapter + SWA/NoPE Decoder)
+(define mg-vlm-cfg
+  (zoo-json-parse-string
+    "{\"model_type\":\"muse_glimmer\",\"image_token_id\":31,\"projector_hidden_size\":24,\"vision_config\":{\"patch_size\":8,\"merge_size\":2,\"hidden_size\":24,\"num_hidden_layers\":1,\"num_attention_heads\":4,\"intermediate_size\":48},\"text_config\":{\"model_type\":\"muse_glimmer_text\",\"vocab_size\":40,\"hidden_size\":32,\"num_hidden_layers\":4,\"num_attention_heads\":4,\"num_key_value_heads\":2,\"head_dim\":8,\"intermediate_size\":64,\"sliding_window\":4,\"output_multiplier\":0.2,\"final_logit_softcapping\":20.0,\"layer_types\":[\"sliding_attention\",\"sliding_attention\",\"sliding_attention\",\"full_attention\"],\"layer_rope_theta\":[500000.0,500000.0,500000.0,0]}}"))
+(define mg-vlm (MuseGlimmerModel mg-vlm-cfg))
+(chk "MuseGlimmerModel 2x2 merge produces 4 visual tokens [1, 4, 32]"
+     (equal? ((no-grad (mg-vlm 'encode-image img)) 'shape) '(1 4 32)))
+;; Prompt has <image> token 31 -> 1 + 4 + 2 = 7 tokens
+(define mg-out (mg-vlm img (tensor '((1 31 5 6)) 'dtype 'int64)))
+(chk "MuseGlimmerModel spliced forward logits shape [1, 7, 40]"
+     (equal? (mg-out 'shape) '(1 7 40)))
+(((mg-out 'pow 2.0) 'mean) 'backward!)
+(chk "MuseGlimmerModel autograd flows through vision_adapter"
+     (let ((w (field (field (field mg-vlm 'vision-tower) 'adapter-fc1) 'weight)))
+       (and (w 'grad) (> (((tensor-abs (w 'grad)) 'sum) 'item) 0.0))))
+(chk "MuseGlimmerModel KV-cached multimodal generate yields 4 tokens"
+     (= (length (mg-vlm 'generate img '(1 31 5 6) 'max-new-tokens 4 'temperature 0.0)) 4))
+
 (println (format "test_vlm.scm: ~a passed, ~a failed" *p* *f*))
 (when (> *f* 0) (error "test_vlm.scm failed"))
